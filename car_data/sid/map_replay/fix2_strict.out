@@ -1,0 +1,15 @@
+./run_variant.sh: line 23: 48336 Killed                  ros2 bag record -o $D/slam_out -s mcap --use-sim-time /tf /pose /map_metadata > rec.log 2>&1
+done fix2_strict
+lc.log
+map.data
+map.pgm
+map.posegraph
+map.yaml
+play.log
+rec.log
+saver.log
+ser.log
+slam.log
+slam_out
+slam_params.yaml
+stf.log
