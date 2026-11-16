@@ -1,0 +1,26 @@
+./run_variant.sh: line 23: 45965 Killed                  ros2 bag record -o $D/slam_out -s mcap --use-sim-time /tf /pose /map_metadata > rec.log 2>&1
+done orig_strict
+lc.log
+map.data
+map.pgm
+map.posegraph
+map.yaml
+play.log
+rec.log
+saver.log
+ser.log
+slam.log
+slam_out
+slam_params.yaml
+stf.log
+e 22: kill: (41642) - No such process
+./run_variant.sh: line 22: kill: (41640) - No such process
+./run_variant.sh: line 22: kill: (41641) - No such process
+done orig_strict
+lc.log
+play.log
+rec.log
+slam.log
+slam_out
+slam_params.yaml
+stf.log
