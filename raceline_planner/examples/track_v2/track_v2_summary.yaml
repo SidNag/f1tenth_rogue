@@ -1,0 +1,19 @@
+map: sid/maps/track_v2.yaml
+kappa_max: 0.5962
+max_steer_rad: 0.2
+wall_margin: 0.25
+vehicle_width: 0.3
+start_pose:
+- 0.0
+- 0.0
+- 0.0
+track_width_min_m: 1.317
+track_width_mean_m: 1.898
+lap_length_m: 52.612
+qp_passes: 1
+iqp_iterations_last_pass: 7
+raceline_kappa_peak: 0.5657
+raceline_steer_peak_rad: 0.19
+min_wall_clearance_m: 0.35
+lap_time_est_s: 52.61
+feasible: true

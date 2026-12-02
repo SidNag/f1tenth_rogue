@@ -1,0 +1,32 @@
+# Raceline planner parameters. Override any of these with --config my.yaml (only the keys you change).
+
+# --- where the car starts (map frame). slam_toolbox puts the map origin at the car's
+# --- pose when mapping started, so (0, 0, 0) is the start line facing +x.
+start_pose: [0.0, 0.0, 0.0]     # x [m], y [m], yaw [rad]; sets driving direction + where the lap starts
+
+# --- vehicle
+wheelbase: 0.34                 # m (measured 11/14)
+vehicle_width: 0.30             # m, body width used for wall clearance
+max_steer_rad: 0.20             # conservative: right lock is only ~13 deg (0.23 rad). kappa_max = tan(max_steer)/wheelbase
+wall_margin: 0.25               # m, extra gap kept between the car's SIDE and the wall
+                                # (car centre stays >= vehicle_width/2 + wall_margin = 0.40 m from any wall)
+
+# --- map -> track
+seal_wall_gaps_m: 0.6           # m, closes wall gaps up to this width so the free space cannot leak out of the track (SLAM walls have lidar gaps). Must stay below the narrowest corridor width
+min_obstacle_area_m2: 0.02      # not-free specks smaller than this inside the track are treated as noise
+min_island_area_m2: 1.0         # the obstacle the track loops around must be at least this big
+stepsize_prep: 0.05             # m, centerline resampling before smoothing
+stepsize_reg: 0.20              # m, point spacing inside the QP (TUMFTM stepsize_reg)
+smoothing_sigma_m: 0.10          # m, RMS deviation the centerline smoothing may take from the raw map centerline
+
+# --- optimisation (TUMFTM mincurv_iqp)
+iqp_iters_min: 3
+iqp_iters_max: 20               # safety cap on IQP iterations
+iqp_curverror_allowed: 0.01     # rad/m (TUMFTM default)
+kappa_tolerance: 0.05           # final line may exceed kappa_max by this fraction before it is rejected
+stepsize_interp_after_opt: 0.10 # m, spacing of the output waypoints
+
+# --- speed profile (placeholder until a/ay limits are measured on the car)
+speed_profile:
+  mode: constant                # 'constant' only for now; see plan_raceline.speed_profile()
+  speed: 1.0                    # m/s
