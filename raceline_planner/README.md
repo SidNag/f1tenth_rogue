@@ -1,5 +1,7 @@
 # Raceline planner (min curvature from a SLAM map)
 
+Team handoff (how it works, QP formulation, parameters, limits): [HANDOFF.md](HANDOFF.md).
+
 Takes a slam_toolbox / map_server map (`.yaml` + `.pgm`) and writes a minimum-curvature racing
 line for pure pursuit. No waypoint CSV, no ROS: runs on the car or on the laptop.
 
