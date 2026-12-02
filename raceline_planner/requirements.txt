@@ -1,0 +1,9 @@
+# pip install -r requirements.txt  &&  pip install --no-deps trajectory-planning-helpers==0.79
+# (tph pins quadprog==0.1.7, which does not build on new Pythons, so it is installed without deps)
+numpy>=1.24
+scipy>=1.10
+matplotlib>=3.5
+scikit-image>=0.20
+pillow
+pyyaml
+quadprog>=0.1.11
