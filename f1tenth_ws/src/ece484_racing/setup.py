@@ -31,6 +31,7 @@ setup(
     entry_points={
         'console_scripts': [
             'pure_pursuit = ece484_racing.pure_pursuit:main',
+            'scan_localizer = ece484_racing.scan_localizer:main',
             'waypoint_logger = ece484_racing.waypoint_logger:main',
         ],
     },

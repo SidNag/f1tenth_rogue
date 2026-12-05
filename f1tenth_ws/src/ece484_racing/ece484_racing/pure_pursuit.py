@@ -23,6 +23,10 @@ How it works (one control tick, run at `rate_hz`):
      0.8 s from rest, exponential decay (tau 0.6 s) to the target, the same kick
      again if the motor stalls while cruising (at most twice), and speed 0 without
      fresh /sensors/core motor telemetry. Lookahead uses the target speed.
+  9. Safety stop (use_safety_stop, default true, safety_monitor.py): latched speed 0
+     until RB is pressed again if the localization speed and the motor speed disagree,
+     the motor runs away from the command, the localization jumps, stops updating or
+     reports a poor fit.
 
 Outputs: AckermannDriveStamped on `drive_topic`, a sphere Marker at the goal
 point on ~/lookahead, and the waypoint path as nav_msgs/Path on ~/path, so you
@@ -50,7 +54,7 @@ import time
 import numpy as np
 import rclpy
 from ackermann_msgs.msg import AckermannDriveStamped
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav_msgs.msg import Path
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException
@@ -59,10 +63,12 @@ from rclpy.signals import SignalHandlerOptions
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from rclpy.time import Time
 from sensor_msgs.msg import Joy
+from std_msgs.msg import Float32MultiArray
 from tf2_ros import Buffer, TransformListener
 from vesc_msgs.msg import VescStateStamped
 from visualization_msgs.msg import Marker
 
+from ece484_racing.safety_monitor import SafetyMonitor
 from ece484_racing.startup_profile import StartupProfile
 
 
@@ -128,6 +134,13 @@ class PurePursuit(Node):
             erpm_gain=float(p('speed_to_erpm_gain', 4614.0).value),
             logger=lambda m: self.get_logger().warn(m))
         motor_topic = p('motor_topic', '/sensors/core').value
+        self.use_safety_stop = bool(p('use_safety_stop', True).value)
+        self.odom_frame = p('odom_frame', 'odom').value
+        self.safety = SafetyMonitor(logger=lambda m: self.get_logger().warn(m))
+        self.create_subscription(Float32MultiArray, p('loc_quality_topic', '/scan_localizer/quality').value,
+                                 self.loc_quality_cb, 10)
+        self.create_subscription(PoseWithCovarianceStamped, p('amcl_pose_topic', '/amcl_pose').value,
+                                 self.amcl_pose_cb, 10)
         joy_topic = p('joy_topic', '/joy').value
         self.tf_timeout = float(p('tf_timeout', 0.2).value)
         self.search_window = int(p('search_window', 50).value)
@@ -163,8 +176,7 @@ class PurePursuit(Node):
         self.path_pub = self.create_publisher(Path, '~/path', latched)
         if self.use_deadman:
             self.create_subscription(Joy, joy_topic, self.joy_cb, 10)
-        if self.use_startup_profile:
-            self.create_subscription(VescStateStamped, motor_topic, self.motor_cb, 10)
+        self.create_subscription(VescStateStamped, motor_topic, self.motor_cb, 10)
 
         self.path_msg = self.make_path_msg()
         self.publish_path()
@@ -191,12 +203,36 @@ class PurePursuit(Node):
         if was_held and not held:
             self.reset_progress()  # deadman released: next run starts with a fresh search
             self.profile.reset(reset_budget=True)
+            self.safety.reset()
         elif held and not was_held:
             self.profile.on_engage()
         self.last_joy = (self.get_clock().now(), held)
 
     def motor_cb(self, msg):
         self.profile.on_motor(msg.state.speed, msg.state.fault_code, time.monotonic())
+
+    def loc_quality_cb(self, msg):
+        if msg.data:
+            self.safety.on_loc_quality(time.monotonic(), fit=float(msg.data[0]))
+
+    def amcl_pose_cb(self, msg):
+        c = msg.pose.covariance
+        self.safety.on_loc_quality(time.monotonic(), std_xy=math.sqrt(max(c[0], c[7], 0.0)),
+                                   std_yaw=math.sqrt(max(c[35], 0.0)))
+
+    def map_odom(self):
+        try:
+            tf = self.tf_buffer.lookup_transform(self.map_frame, self.odom_frame, Time())
+        except Exception:
+            return None
+        t = tf.transform.translation
+        return (t.x, t.y, yaw_from_quaternion(tf.transform.rotation))
+
+    def safety_ok(self, pose, target_speed, driving):
+        if not self.use_safety_stop:
+            return True
+        return self.safety.check(time.monotonic(), pose, self.map_odom(), self.profile.motor_speed,
+                                 target_speed, self.profile.state(), driving)
 
     def reset_progress(self):
         """Forget where we were on the path (e.g. the car was carried back to the start)."""
@@ -320,6 +356,9 @@ class PurePursuit(Node):
         steer = math.atan(self.wheelbase * kappa)
         steer = max(-self.max_steer, min(self.max_steer, steer))
 
+        driving = self.deadman_ok() and speed > 0.0
+        if not self.safety_ok((x, y, yaw), speed, driving):
+            speed = 0.0
         if not self.deadman_ok():
             speed = 0.0
         elif self.use_startup_profile:

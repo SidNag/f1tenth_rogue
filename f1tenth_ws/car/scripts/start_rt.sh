@@ -43,6 +43,7 @@ if ((record)) && ! job_running rtbag; then
   sleep 3
   start_job rtbag ros2 bag record -o "$BAGS/rt_$(date +%Y%m%d_%H%M%S)" \
     /scan /odom /tf /tf_static /sensors/core /joy /drive /teleop /ackermann_cmd \
-    /commands/motor/speed /amcl_pose /particle_cloud /raceline_tracker/ref /raceline_tracker/debug
+    /commands/motor/speed /amcl_pose /particle_cloud /scan_localizer/pose /scan_localizer/quality \
+    /raceline_tracker/ref /raceline_tracker/debug
 fi
 echo "Check: tail -f $LOGS/rt.log   (want: 'Loaded N waypoints', amcl 'Setting pose', 'Managed nodes are active')"

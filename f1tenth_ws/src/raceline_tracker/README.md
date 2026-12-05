@@ -34,6 +34,11 @@ tail -f car/runtime/logs/rt.log
 car/scripts/stop_rt.sh                          # or stop_rt.sh rt to keep bringup running
 ```
 
+Localization defaults to `scan_localizer` (ece484_racing, matches every lidar scan to the map; after the
+12-05 crash replay it tracked within ~5 cm where AMCL was 0.75 m off). `localizer:=amcl` brings back AMCL.
+Both controllers latch a safety stop (speed 0 until RB is pressed again) when localization and motor speed
+disagree, the motor runs away, or localization jumps, stops updating or fits poorly; the reason is in the log.
+
 Append `nobag rt:=false` for localization only, or `drive_topic:=/rt_dryrun/drive` to watch
 the commands without driving. Gains: `k_cte:=`, `k_heading:=`, `ff_preview:=` on the command line,
 the rest in `config/rt_car.yaml`. Debug topics: `/raceline_tracker/debug`

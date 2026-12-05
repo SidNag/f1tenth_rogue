@@ -10,6 +10,8 @@ Same interfaces as ece484_racing/pure_pursuit.py, so it is a drop-in alternative
   launch    speed is shaped like mapping_controller (ece484_racing/startup_profile.py): 2.0 m/s
             kick for up to 0.8 s from rest, decay (tau 0.6 s) to the target, re-kick on a motor
             stall (max 2), speed 0 without fresh /sensors/core telemetry. use_startup_profile.
+  safety    latched stop until RB is pressed again (ece484_racing/safety_monitor.py): localization
+            vs motor speed mismatch, motor runaway, localization jump / not updating / poor fit.
   speed     CSV speed column (use_csv_speed) or the `speed` parameter, times speed_scale
 
 Steering (see core.py):
@@ -26,7 +28,7 @@ import time
 
 import rclpy
 from ackermann_msgs.msg import AckermannDriveStamped
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav_msgs.msg import Path
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException
@@ -36,6 +38,7 @@ from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
 from sensor_msgs.msg import Joy
 from std_msgs.msg import Float32MultiArray
+from ece484_racing.safety_monitor import SafetyMonitor
 from ece484_racing.startup_profile import StartupProfile
 from tf2_ros import Buffer, TransformListener
 from vesc_msgs.msg import VescStateStamped
@@ -84,6 +87,13 @@ class RacelineTracker(Node):
             erpm_gain=float(p('speed_to_erpm_gain', 4614.0).value),
             logger=lambda m: self.get_logger().warn(m))
         motor_topic = p('motor_topic', '/sensors/core').value
+        self.use_safety_stop = bool(p('use_safety_stop', True).value)
+        self.odom_frame = p('odom_frame', 'odom').value
+        self.safety = SafetyMonitor(logger=lambda m: self.get_logger().warn(m))
+        self.create_subscription(Float32MultiArray, p('loc_quality_topic', '/scan_localizer/quality').value,
+                                 self.loc_quality_cb, 10)
+        self.create_subscription(PoseWithCovarianceStamped, p('amcl_pose_topic', '/amcl_pose').value,
+                                 self.amcl_pose_cb, 10)
         joy_topic = p('joy_topic', '/joy').value
         self.tf_timeout = float(p('tf_timeout', 0.3).value)
         self.max_cte = float(p('max_cte', 1.0).value)  # stop if this far off the line
@@ -119,8 +129,7 @@ class RacelineTracker(Node):
         self.path_pub = self.create_publisher(Path, '~/path', latched)
         if self.use_deadman:
             self.create_subscription(Joy, joy_topic, self.joy_cb, 10)
-        if self.use_startup_profile:
-            self.create_subscription(VescStateStamped, motor_topic, self.motor_cb, 10)
+        self.create_subscription(VescStateStamped, motor_topic, self.motor_cb, 10)
         self.path_msg = self.make_path_msg()
         self.publish_path()
         self.create_timer(1.0, self.publish_path)
@@ -150,12 +159,36 @@ class RacelineTracker(Node):
         if was_held and not held:
             self.reset_progress()
             self.profile.reset(reset_budget=True)
+            self.safety.reset()
         elif held and not was_held:
             self.profile.on_engage()
         self.last_joy = (self.get_clock().now(), held)
 
     def motor_cb(self, msg):
         self.profile.on_motor(msg.state.speed, msg.state.fault_code, time.monotonic())
+
+    def loc_quality_cb(self, msg):
+        if msg.data:
+            self.safety.on_loc_quality(time.monotonic(), fit=float(msg.data[0]))
+
+    def amcl_pose_cb(self, msg):
+        c = msg.pose.covariance
+        self.safety.on_loc_quality(time.monotonic(), std_xy=math.sqrt(max(c[0], c[7], 0.0)),
+                                   std_yaw=math.sqrt(max(c[35], 0.0)))
+
+    def map_odom(self):
+        try:
+            tf = self.tf_buffer.lookup_transform(self.map_frame, self.odom_frame, Time())
+        except Exception:
+            return None
+        t = tf.transform.translation
+        return (t.x, t.y, yaw_from_quaternion(tf.transform.rotation))
+
+    def safety_ok(self, pose, target_speed, driving):
+        if not self.use_safety_stop:
+            return True
+        return self.safety.check(time.monotonic(), pose, self.map_odom(), self.profile.motor_speed,
+                                 target_speed, self.profile.state(), driving)
 
     def reset_progress(self):
         if self.finished:
@@ -222,6 +255,9 @@ class RacelineTracker(Node):
         else:
             self.off_line = False
 
+        driving = self.deadman_ok() and speed > 0.0
+        if not self.safety_ok((x, y, yaw), speed, driving):
+            speed = 0.0
         if not self.deadman_ok():
             speed = 0.0
         elif self.use_startup_profile:

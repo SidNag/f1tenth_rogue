@@ -1,7 +1,7 @@
-"""Real car: AMCL localization on the track map + raceline tracker (curvature + feedback).
+"""Real car: localization (scan_localizer, or AMCL with localizer:=amcl) + raceline tracker.
 
-Mirrors ece484_racing/car_pp.launch.py (same map_server/AMCL/lifecycle nodes and the same
-amcl_car.yaml from ece484_racing), with raceline_tracker in place of pure_pursuit.
+Mirrors ece484_racing/car_pp.launch.py (same localization nodes from
+ece484_racing.localization_launch), with raceline_tracker in place of pure_pursuit.
 Bringup (VESC, lidar, joy, mux, odom TF) must already be running.
 
   ros2 launch raceline_tracker car_rt.launch.py [map:=/abs/map.yaml] [waypoint_file:=/abs/raceline_tum.csv]
@@ -22,9 +22,10 @@ from launch.substitutions import LaunchConfiguration as LC
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
+from ece484_racing.localization_launch import localization_args, localization_nodes
+
 
 def generate_launch_description():
-    amcl_params = os.path.join(get_package_share_directory('ece484_racing'), 'config', 'amcl_car.yaml')
     rt_params = os.path.join(get_package_share_directory('raceline_tracker'), 'config', 'rt_car.yaml')
     car_root = Path(os.environ.get('F1TENTH_CAR_DIR', Path.home() / 'f1tenth_rogue' / 'f1tenth_ws' / 'car'))
     raceline = car_root.parent.parent / 'raceline_planner' / 'examples' / 'track_v2' / 'track_v2_raceline_tum.csv'
@@ -50,16 +51,6 @@ def generate_launch_description():
                               description='true only for bag replay tests on the laptop'),
     ]
     sim = {'use_sim_time': b('use_sim_time')}
-    map_server = Node(
-        package='nav2_map_server', executable='map_server', name='map_server', output='screen',
-        parameters=[amcl_params, sim, {'yaml_filename': LC('map')}])
-    amcl = Node(
-        package='nav2_amcl', executable='amcl', name='amcl', output='screen',
-        parameters=[amcl_params, sim, {'initial_pose.x': f('x'), 'initial_pose.y': f('y'),
-                                       'initial_pose.yaw': f('yaw')}])
-    lifecycle = Node(
-        package='nav2_lifecycle_manager', executable='lifecycle_manager',
-        name='lifecycle_manager_localization', output='screen', parameters=[amcl_params, sim])
     tracker = Node(
         package='raceline_tracker', executable='raceline_tracker', name='raceline_tracker',
         output='screen', condition=IfCondition(LC('rt')),
@@ -73,4 +64,4 @@ def generate_launch_description():
             'k_heading': f('k_heading'),
             'ff_preview': f('ff_preview'),
         }])
-    return LaunchDescription(args + [map_server, amcl, lifecycle, tracker])
+    return LaunchDescription(args + localization_args() + localization_nodes() + [tracker])

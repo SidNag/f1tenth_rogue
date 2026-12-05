@@ -1,4 +1,4 @@
-"""Real car: AMCL localization on the fixed track map + pure pursuit.
+"""Real car: localization on the track map (scan_localizer, or AMCL with localizer:=amcl) + pure pursuit.
 
 Bringup (VESC, lidar, joy, mux, odom TF) must already be running (started separately).
 
@@ -21,10 +21,11 @@ from launch.substitutions import LaunchConfiguration as LC
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
+from ece484_racing.localization_launch import localization_args, localization_nodes
+
 
 def generate_launch_description():
     share = get_package_share_directory('ece484_racing')
-    amcl_params = os.path.join(share, 'config', 'amcl_car.yaml')
     pp_params = os.path.join(share, 'config', 'pp_car.yaml')
     f = lambda name: ParameterValue(LC(name), value_type=float)  # noqa: E731
 
@@ -47,16 +48,6 @@ def generate_launch_description():
                               description='true only for bag replay tests on the laptop'),
     ]
     sim = {'use_sim_time': ParameterValue(LC('use_sim_time'), value_type=bool)}
-    map_server = Node(
-        package='nav2_map_server', executable='map_server', name='map_server', output='screen',
-        parameters=[amcl_params, sim, {'yaml_filename': LC('map')}])
-    amcl = Node(
-        package='nav2_amcl', executable='amcl', name='amcl', output='screen',
-        parameters=[amcl_params, sim, {'initial_pose.x': f('x'), 'initial_pose.y': f('y'),
-                                  'initial_pose.yaw': f('yaw')}])
-    lifecycle = Node(
-        package='nav2_lifecycle_manager', executable='lifecycle_manager',
-        name='lifecycle_manager_localization', output='screen', parameters=[amcl_params, sim])
     pure_pursuit = Node(
         package='ece484_racing', executable='pure_pursuit', name='pure_pursuit', output='screen',
         condition=IfCondition(LC('pp')),
@@ -68,4 +59,4 @@ def generate_launch_description():
             'lookahead_min': f('lookahead_min'),
             'use_csv_lookahead': ParameterValue(LC('use_csv_lookahead'), value_type=bool),
         }])
-    return LaunchDescription(args + [map_server, amcl, lifecycle, pure_pursuit])
+    return LaunchDescription(args + localization_args() + localization_nodes() + [pure_pursuit])
