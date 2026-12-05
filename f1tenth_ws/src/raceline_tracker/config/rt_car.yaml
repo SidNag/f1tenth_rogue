@@ -1,0 +1,32 @@
+# Raceline tracker on the real car (pose from AMCL via TF map->odom->base_link).
+# Same frames, topics, deadman and safety behaviour as ece484_racing/config/pp_car.yaml.
+raceline_tracker:
+  ros__parameters:
+    drive_topic: /drive        # ackermann_mux 'navigation' input (prio 10); /teleop (prio 100) wins when publishing
+    map_frame: map
+    base_frame: base_link      # errors are measured here (rear axle), where atan(L*kappa) is exact
+    wheelbase: 0.34            # measured 13.4 in
+    max_steer: 0.35            # LEFT servo limit 0.348 rad; RIGHT still saturates ~0.23 in the VESC servo clamp
+    speed: 1.0                 # used only when use_csv_speed is false
+    use_csv_speed: true        # raceline vx column (track_v2: 1.0 m/s everywhere)
+    speed_scale: 1.0           # multiplies whichever speed is used
+    use_csv_kappa: true        # TUM kappa column; false (or no column) -> computed from x,y
+    kappa_smooth: 5            # moving-average width (points) for curvature computed from x,y
+    # delta = ff_gain*atan(L*kappa(s+ff_preview)) - k_heading*e_psi - atan(k_cte*e/(k_soft+v))
+    ff_gain: 1.0
+    ff_preview: 0.1            # m: look up curvature slightly ahead to cover servo lag
+    k_heading: 0.6             # rad/rad
+    k_cte: 1.0                 # 1/s-ish; with k_soft 0.5 and v=1: ~0.66 rad per m of error before atan
+    k_soft: 0.5                # m/s: keeps the cross-track term finite at low speed
+    ref_offset: 0.0            # m ahead of base_link to measure errors (0.34 = front axle, Stanley)
+    rate_hz: 50.0
+    use_deadman: true          # hold RB (button 5) ONLY to move; LB = human teleop wins the mux
+    deadman_button: 5
+    joy_topic: /joy
+    tf_timeout: 0.3
+    max_cte: 1.0               # speed 0 if more than this far off the raceline (bad localization)
+    closed_loop: true
+    stop_ramp: 1.0
+    stop_dist: 0.3
+    search_window: 50
+    relocalize_dist: 1.0

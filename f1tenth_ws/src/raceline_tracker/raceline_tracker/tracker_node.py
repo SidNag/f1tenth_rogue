@@ -1,0 +1,251 @@
+"""Raceline tracker: curvature feedforward + Stanley-style feedback (ROS 2 node).
+
+Same interfaces as ece484_racing/pure_pursuit.py, so it is a drop-in alternative:
+  pose      TF map_frame -> base_frame (AMCL on the car), stale/missing -> speed 0
+  output    AckermannDriveStamped on drive_topic (/drive -> ackermann_mux navigation input)
+  deadman   drives only while joystick button deadman_button (RB = 5) is held; releasing it
+            resets progress so the car can be carried back and restarted
+  speed     CSV speed column (use_csv_speed) or the `speed` parameter, times speed_scale
+
+Steering (see core.py):
+  delta = atan(L * kappa_ref(s + ff_preview)) - k_heading * e_psi - atan(k_cte * e / (k_soft + v))
+clamped to +-max_steer, with e / e_psi measured at base_link (rear axle) against the raceline.
+
+Waypoint file: the raceline planner's *_raceline_tum.csv (uses its kappa and vx columns) or any
+x,y[,v] CSV (curvature is then computed from x,y). Debug: ~/ref (Marker at the projected point),
+~/path (nav_msgs/Path), ~/debug (Float32MultiArray: cte, e_psi, kappa, ff, fb_head, fb_cte, steer, speed).
+"""
+import math
+import signal
+
+import rclpy
+from ackermann_msgs.msg import AckermannDriveStamped
+from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import Path
+from rclpy.duration import Duration
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from rclpy.signals import SignalHandlerOptions
+from rclpy.time import Time
+from sensor_msgs.msg import Joy
+from std_msgs.msg import Float32MultiArray
+from tf2_ros import Buffer, TransformListener
+from visualization_msgs.msg import Marker
+
+from raceline_tracker.core import Tracker, load_path
+
+
+def yaw_from_quaternion(q):
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+class RacelineTracker(Node):
+    def __init__(self):
+        super().__init__('raceline_tracker')
+        p = self.declare_parameter
+        self.drive_topic = p('drive_topic', '/drive').value
+        self.map_frame = p('map_frame', 'map').value
+        self.base_frame = p('base_frame', 'base_link').value
+        self.waypoint_file = p('waypoint_file', '').value
+        wheelbase = float(p('wheelbase', 0.34).value)
+        self.max_steer = float(p('max_steer', 0.35).value)
+        self.speed = float(p('speed', 1.0).value)
+        self.use_csv_speed = bool(p('use_csv_speed', False).value)
+        self.speed_scale = float(p('speed_scale', 1.0).value)
+        self.use_csv_kappa = bool(p('use_csv_kappa', True).value)
+        gains = dict(
+            k_cte=float(p('k_cte', 1.0).value),
+            k_soft=float(p('k_soft', 0.5).value),
+            k_heading=float(p('k_heading', 0.6).value),
+            ff_gain=float(p('ff_gain', 1.0).value),
+            ff_preview=float(p('ff_preview', 0.1).value),
+            ref_offset=float(p('ref_offset', 0.0).value),
+            kappa_smooth=int(p('kappa_smooth', 5).value),
+        )
+        rate_hz = float(p('rate_hz', 50.0).value)
+        self.use_deadman = bool(p('use_deadman', True).value)
+        self.deadman_button = int(p('deadman_button', 5).value)
+        joy_topic = p('joy_topic', '/joy').value
+        self.tf_timeout = float(p('tf_timeout', 0.3).value)
+        self.max_cte = float(p('max_cte', 1.0).value)  # stop if this far off the line
+        self.closed_loop = bool(p('closed_loop', True).value)
+        self.stop_ramp = float(p('stop_ramp', 1.0).value)
+        self.stop_dist = float(p('stop_dist', 0.3).value)
+        self.relocalize_dist = float(p('relocalize_dist', 1.0).value)
+
+        path = load_path(self.waypoint_file)
+        if self.use_csv_speed and path['v'] is None:
+            self.get_logger().warn('use_csv_speed is true but the CSV has no speed column; using `speed`')
+            self.use_csv_speed = False
+        self.tr = Tracker(
+            path['xy'], kappa=path['kappa'] if self.use_csv_kappa else None,
+            speeds=path['v'] if self.use_csv_speed else None, closed_loop=self.closed_loop,
+            wheelbase=wheelbase, max_steer=self.max_steer,
+            search_window=int(p('search_window', 50).value),
+            relocalize_dist=self.relocalize_dist, **gains)
+        self.finished = False
+        self.last_pose = None
+        self.last_joy = None
+        self.cmd_speed = 0.0
+        self.off_line = False
+
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.drive_pub = self.create_publisher(AckermannDriveStamped, self.drive_topic, 10)
+        self.marker_pub = self.create_publisher(Marker, '~/ref', 10)
+        self.debug_pub = self.create_publisher(Float32MultiArray, '~/debug', 10)
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.path_pub = self.create_publisher(Path, '~/path', latched)
+        if self.use_deadman:
+            self.create_subscription(Joy, joy_topic, self.joy_cb, 10)
+        self.path_msg = self.make_path_msg()
+        self.publish_path()
+        self.create_timer(1.0, self.publish_path)
+        self.create_timer(1.0 / rate_hz, self.tick)
+        self.get_logger().info(
+            f'Loaded {self.tr.n} waypoints ({self.tr.length:.1f} m) from {self.waypoint_file}; '
+            f'kappa from {"CSV" if self.tr.kappa_from_csv else "x,y"} '
+            f'(max |kappa| {abs(self.tr.kappa).max():.2f} 1/m -> '
+            f'{math.atan(wheelbase * abs(self.tr.kappa).max()):.3f} rad); '
+            f'speed={"CSV" if self.use_csv_speed else self.speed} x{self.speed_scale}; '
+            f'k_cte={gains["k_cte"]} k_soft={gains["k_soft"]} k_heading={gains["k_heading"]} '
+            f'ff_preview={gains["ff_preview"]}; max_steer={self.max_steer}; deadman={self.use_deadman}')
+
+    # ------------------------------------------------------------------ inputs
+    def joy_cb(self, msg):
+        held = len(msg.buttons) > self.deadman_button and msg.buttons[self.deadman_button] == 1
+        was_held = self.last_joy is not None and self.last_joy[1]
+        if was_held and not held:
+            self.reset_progress()
+        self.last_joy = (self.get_clock().now(), held)
+
+    def reset_progress(self):
+        if self.finished:
+            self.get_logger().info('Progress reset; ready for another run')
+        self.tr.reset()
+        self.finished = False
+
+    def deadman_ok(self):
+        if not self.use_deadman:
+            return True
+        if self.last_joy is None:
+            return False
+        stamp, held = self.last_joy
+        return held and (self.get_clock().now() - stamp) < Duration(seconds=0.5)
+
+    def get_pose(self):
+        try:
+            tf = self.tf_buffer.lookup_transform(self.map_frame, self.base_frame, Time())
+        except Exception as e:
+            self.get_logger().warn(f'No TF {self.map_frame}->{self.base_frame}: {e}',
+                                   throttle_duration_sec=2.0)
+            return None
+        age = self.get_clock().now() - Time.from_msg(tf.header.stamp)
+        if age > Duration(seconds=self.tf_timeout):
+            self.get_logger().warn(f'TF is stale ({age.nanoseconds / 1e9:.2f} s old)',
+                                   throttle_duration_sec=2.0)
+            return None
+        t = tf.transform.translation
+        return t.x, t.y, yaw_from_quaternion(tf.transform.rotation)
+
+    # ------------------------------------------------------------- main loop
+    def tick(self):
+        pose = self.get_pose()
+        if pose is None:
+            self.publish_drive(0.0, 0.0)
+            return
+        x, y, yaw = pose
+        if self.last_pose is not None and \
+                math.hypot(x - self.last_pose[0], y - self.last_pose[1]) > self.relocalize_dist:
+            self.get_logger().info('Pose jumped; re-searching the whole path')
+            self.reset_progress()
+        self.last_pose = (x, y)
+
+        # steer is computed with the speed being commanded now (k_soft keeps it finite at 0)
+        steer, info = self.tr.step(x, y, yaw, self.cmd_speed)
+        speed = self.tr.speed_at(info['s'], self.speed) * self.speed_scale
+
+        if not self.closed_loop:
+            remaining = self.tr.length - info['s']
+            if remaining < self.stop_dist and not self.finished:
+                self.finished = True
+                self.get_logger().info(f'Reached the end of the path ({remaining:.2f} m); stopping')
+            if self.finished:
+                speed = 0.0
+            else:
+                speed *= min(1.0, remaining / self.stop_ramp)
+
+        if abs(info['cte']) > self.max_cte:
+            if not self.off_line:
+                self.get_logger().warn(f'{info["cte"]:+.2f} m off the raceline (> max_cte '
+                                       f'{self.max_cte}); speed 0 until back near it')
+            self.off_line = True
+            speed = 0.0
+        else:
+            self.off_line = False
+
+        if not self.deadman_ok():
+            speed = 0.0
+        self.cmd_speed = speed
+        self.publish_drive(speed, steer)
+        self.publish_marker(*info['foot'])
+        self.debug_pub.publish(Float32MultiArray(data=[
+            float(info['cte']), float(info['e_psi']), float(info['kappa']), float(info['ff']),
+            float(info['fb_head']), float(info['fb_cte']), float(steer), float(speed)]))
+
+    # ---------------------------------------------------------------- outputs
+    def publish_drive(self, speed, steer):
+        msg = AckermannDriveStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = self.base_frame
+        msg.drive.speed = float(speed)
+        msg.drive.steering_angle = float(steer)
+        self.drive_pub.publish(msg)
+
+    def publish_marker(self, fx, fy):
+        m = Marker()
+        m.header.frame_id = self.map_frame
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.ns, m.id, m.type, m.action = 'ref', 0, Marker.SPHERE, Marker.ADD
+        m.pose.position.x, m.pose.position.y = float(fx), float(fy)
+        m.pose.orientation.w = 1.0
+        m.scale.x = m.scale.y = m.scale.z = 0.2
+        m.color.r, m.color.g, m.color.b, m.color.a = 0.1, 0.9, 0.3, 1.0
+        self.marker_pub.publish(m)
+
+    def make_path_msg(self):
+        path = Path()
+        path.header.frame_id = self.map_frame
+        for px, py in self.tr.xy:
+            ps = PoseStamped()
+            ps.header.frame_id = self.map_frame
+            ps.pose.position.x, ps.pose.position.y = float(px), float(py)
+            ps.pose.orientation.w = 1.0
+            path.poses.append(ps)
+        return path
+
+    def publish_path(self):
+        self.path_msg.header.stamp = self.get_clock().now().to_msg()
+        self.path_pub.publish(self.path_msg)
+
+
+def main(args=None):
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    node = RacelineTracker()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        if rclpy.ok():
+            node.publish_drive(0.0, 0.0)
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
