@@ -9,7 +9,7 @@ Same interfaces as ece484_racing/pure_pursuit.py, so it is a drop-in alternative
 
 Steering (see core.py):
   delta = atan(L * kappa_ref(s + ff_preview)) - k_heading * e_psi - atan(k_cte * e / (k_soft + v))
-clamped to +-max_steer, with e / e_psi measured at base_link (rear axle) against the raceline.
+clamped to [-max_right_steer, max_left_steer] (0.23 / 0.34 rad, the servo limits), with e / e_psi measured at base_link (rear axle) against the raceline.
 
 Waypoint file: the raceline planner's *_raceline_tum.csv (uses its kappa and vx columns) or any
 x,y[,v] CSV (curvature is then computed from x,y). Debug: ~/ref (Marker at the projected point),
@@ -49,7 +49,8 @@ class RacelineTracker(Node):
         self.base_frame = p('base_frame', 'base_link').value
         self.waypoint_file = p('waypoint_file', '').value
         wheelbase = float(p('wheelbase', 0.34).value)
-        self.max_steer = float(p('max_steer', 0.35).value)
+        self.max_left_steer = float(p('max_left_steer', 0.34).value)
+        self.max_right_steer = float(p('max_right_steer', 0.23).value)
         self.speed = float(p('speed', 1.0).value)
         self.use_csv_speed = bool(p('use_csv_speed', False).value)
         self.speed_scale = float(p('speed_scale', 1.0).value)
@@ -81,7 +82,8 @@ class RacelineTracker(Node):
         self.tr = Tracker(
             path['xy'], kappa=path['kappa'] if self.use_csv_kappa else None,
             speeds=path['v'] if self.use_csv_speed else None, closed_loop=self.closed_loop,
-            wheelbase=wheelbase, max_steer=self.max_steer,
+            wheelbase=wheelbase, max_left_steer=self.max_left_steer,
+            max_right_steer=self.max_right_steer,
             search_window=int(p('search_window', 50).value),
             relocalize_dist=self.relocalize_dist, **gains)
         self.finished = False
@@ -110,7 +112,7 @@ class RacelineTracker(Node):
             f'{math.atan(wheelbase * abs(self.tr.kappa).max()):.3f} rad); '
             f'speed={"CSV" if self.use_csv_speed else self.speed} x{self.speed_scale}; '
             f'k_cte={gains["k_cte"]} k_soft={gains["k_soft"]} k_heading={gains["k_heading"]} '
-            f'ff_preview={gains["ff_preview"]}; max_steer={self.max_steer}; deadman={self.use_deadman}')
+            f'ff_preview={gains["ff_preview"]}; steer limits L {self.max_left_steer} / R {self.max_right_steer}; deadman={self.use_deadman}')
 
     # ------------------------------------------------------------------ inputs
     def joy_cb(self, msg):

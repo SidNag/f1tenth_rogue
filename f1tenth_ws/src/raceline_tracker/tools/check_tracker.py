@@ -5,7 +5,7 @@
         [--map ../../../raceline_planner/examples/track_v2/track_v2.yaml] [--compare-pp]
 
 Runs raceline_tracker/core.py (the same code as the ROS node) at 50 Hz on a kinematic bicycle
-with a first-order steering lag, the car's asymmetric servo limits (left 0.348, right 0.229 rad),
+with a first-order steering lag, the car's asymmetric servo limits (left 0.34, right 0.23 rad),
 AMCL-like pose noise and pose latency, starting from an offset pose. Reports cross-track and
 heading error on lap 2 and, with --map, how close the car centre gets to the walls (uses
 raceline_planner/map_to_track.py, read only). --compare-pp also runs the pure pursuit law from
@@ -45,7 +45,7 @@ def simulate(a, path, law):
     rng = np.random.default_rng(a.seed)
     xy = path['xy']
     tr = Tracker(xy, kappa=None if a.xy_kappa else path['kappa'], speeds=path['v'],
-                 wheelbase=a.wheelbase, max_steer=a.max_steer, k_cte=a.k_cte, k_soft=a.k_soft,
+                 wheelbase=a.wheelbase, max_left_steer=a.left_limit, max_right_steer=a.right_limit, k_cte=a.k_cte, k_soft=a.k_soft,
                  k_heading=a.k_heading, ff_gain=a.ff_gain, ff_preview=a.ff_preview,
                  ref_offset=a.ref_offset)
     dt = 0.02
@@ -76,7 +76,7 @@ def simulate(a, path, law):
             yc = -math.sin(myaw) * dx + math.cos(myaw) * dy
             dist = math.hypot(dx, dy)
             cmd = math.atan(a.wheelbase * 2 * yc / dist ** 2) if dist > 1e-6 else 0.0
-            cmd = max(-a.max_steer, min(a.max_steer, cmd))
+            cmd = max(-a.right_limit, min(a.left_limit, cmd))
         cmd = max(-a.right_limit, min(a.left_limit, cmd))   # the car's servo clamp
         steer += (cmd - steer) * min(1.0, dt / a.steer_tau)
         x += v * math.cos(yaw) * dt
@@ -103,9 +103,8 @@ def main():
     ap.add_argument('--speed', type=float, help='constant speed instead of the CSV v column')
     ap.add_argument('--xy-kappa', action='store_true', help='ignore a kappa column; compute from x,y')
     ap.add_argument('--wheelbase', type=float, default=0.34)
-    ap.add_argument('--max-steer', type=float, default=0.35)
-    ap.add_argument('--left-limit', type=float, default=0.348)
-    ap.add_argument('--right-limit', type=float, default=0.229)
+    ap.add_argument('--left-limit', type=float, default=0.34)
+    ap.add_argument('--right-limit', type=float, default=0.23)
     ap.add_argument('--k-cte', type=float, default=1.0)
     ap.add_argument('--k-soft', type=float, default=0.5)
     ap.add_argument('--k-heading', type=float, default=0.6)

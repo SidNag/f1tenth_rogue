@@ -7,7 +7,7 @@ does not change. It tracks the raceline from `raceline_planner/` using the plann
 delta = atan(L * kappa_ref(s + ff_preview))       feedforward: steer the curvature the raceline was designed with
       - k_heading * e_psi                          feedback: heading error vs the raceline
       - atan(k_cte * e / (k_soft + v))             feedback: cross-track error (Stanley-style)
-clamped to +-max_steer (0.35 rad; the VESC still clamps right turns at ~0.23 rad)
+clamped to [-0.23, +0.34] rad (right / left servo limits, max_right_steer / max_left_steer)
 ```
 
 `e` and `e_psi` are measured at `base_link` (rear axle) against the closest point of the raceline,

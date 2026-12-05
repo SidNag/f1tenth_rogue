@@ -6,13 +6,14 @@ raceline_tracker:
     map_frame: map
     base_frame: base_link      # errors are measured here (rear axle), where atan(L*kappa) is exact
     wheelbase: 0.34            # measured 13.4 in
-    max_steer: 0.35            # LEFT servo limit 0.348 rad; RIGHT still saturates ~0.23 in the VESC servo clamp
+    max_left_steer: 0.34       # servo limits (same as the mapping controller and the planner):
+    max_right_steer: 0.23      # left 0.34 rad, right 0.23 rad (VESC servo clamp)
     speed: 1.0                 # used only when use_csv_speed is false
     use_csv_speed: true        # raceline vx column (track_v2: 1.0 m/s everywhere)
     speed_scale: 1.0           # multiplies whichever speed is used
     use_csv_kappa: true        # TUM kappa column; false (or no column) -> computed from x,y
     kappa_smooth: 5            # moving-average width (points) for curvature computed from x,y
-    # delta = ff_gain*atan(L*kappa(s+ff_preview)) - k_heading*e_psi - atan(k_cte*e/(k_soft+v))
+    # delta = ff_gain*atan(L*kappa(s+ff_preview)) - k_heading*e_psi - atan(k_cte*e/(k_soft+v)), clamped to [-R, L]
     ff_gain: 1.0
     ff_preview: 0.1            # m: look up curvature slightly ahead to cover servo lag
     k_heading: 0.6             # rad/rad

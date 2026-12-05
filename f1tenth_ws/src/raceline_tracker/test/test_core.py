@@ -51,3 +51,12 @@ def test_load_xyv(tmp_path):
     p.write_text('x,y,v\n0,0,1\n1,0,1\n2,1,0.7\n')
     d = load_path(p)
     assert d['kappa'] is None and np.allclose(d['v'], [1, 1, 0.7])
+
+
+def test_asymmetric_clamp():
+    xy = np.c_[np.linspace(0, 20, 201), np.zeros(201)]
+    tr = Tracker(xy, closed_loop=False)
+    left, _ = tr.step(5.0, -3.0, 0.0, 1.0)       # far right of the line, steer hard left
+    tr.reset()
+    right, _ = tr.step(5.0, 3.0, 0.0, 1.0)       # far left of the line, steer hard right
+    assert abs(left - 0.34) < 1e-9 and abs(right + 0.23) < 1e-9

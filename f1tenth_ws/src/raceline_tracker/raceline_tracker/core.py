@@ -12,7 +12,7 @@ Control law, evaluated at the reference point P = base_link + ref_offset * headi
     delta   = ff_gain * atan(L * kappa_ref(s + ff_preview))     feedforward: the raceline's curvature
             - k_heading * e_psi                                 feedback: heading error
             - atan(k_cte * e / (k_soft + v))                    feedback: cross-track error
-    delta   = clamp(delta, -max_steer, max_steer)
+    delta   = clamp(delta, -max_right_steer, max_left_steer)   (servo: 0.34 left, 0.23 right)
 
 On the path with no error only the feedforward term is left, so the car steers exactly the
 curvature the raceline planner designed. The feedback terms pull it back when it is off.
@@ -114,7 +114,7 @@ class Tracker:
     """Path + control law. Call reset() when the car is moved, step() every tick."""
 
     def __init__(self, xy, kappa=None, speeds=None, closed_loop=True, wheelbase=0.34,
-                 max_steer=0.35, k_cte=1.0, k_soft=0.5, k_heading=0.6, ff_gain=1.0,
+                 max_left_steer=0.34, max_right_steer=0.23, k_cte=1.0, k_soft=0.5, k_heading=0.6, ff_gain=1.0,
                  ff_preview=0.1, ref_offset=0.0, kappa_smooth=5, search_window=50,
                  relocalize_dist=1.0):
         xy = np.asarray(xy, float)
@@ -137,7 +137,8 @@ class Tracker:
             self.pt_psi[-1] = self.seg_psi[-2]
         self.s = np.r_[0.0, np.cumsum(self.seg_len)]           # s[i] at point i, s[n] = lap
         self.length = self.s[-1] if closed_loop else self.s[-2]
-        self.L, self.max_steer = wheelbase, max_steer
+        self.L = wheelbase
+        self.max_left_steer, self.max_right_steer = max_left_steer, max_right_steer
         self.k_cte, self.k_soft, self.k_heading = k_cte, k_soft, k_heading
         self.ff_gain, self.ff_preview, self.ref_offset = ff_gain, ff_preview, ref_offset
         self.search_window, self.relocalize_dist = search_window, relocalize_dist
@@ -207,7 +208,7 @@ class Tracker:
         ff = self.ff_gain * math.atan(self.L * kappa)
         fb_head = -self.k_heading * e_psi
         fb_cte = -math.atan2(self.k_cte * cte, self.k_soft + abs(v))
-        steer = max(-self.max_steer, min(self.max_steer, ff + fb_head + fb_cte))
+        steer = max(-self.max_right_steer, min(self.max_left_steer, ff + fb_head + fb_cte))
         info = {'idx': j, 's': s, 'cte': cte, 'e_psi': e_psi, 'kappa': kappa, 'ff': ff,
                 'fb_head': fb_head, 'fb_cte': fb_cte, 'foot': foot}
         return steer, info

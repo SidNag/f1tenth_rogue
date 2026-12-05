@@ -115,8 +115,10 @@ if [[ $from != drive ]]; then
     echo >&2
     ((rc == 2)) && echo "Planner: no drivable line within the steering/margin limits (see $out/*_summary.yaml)." >&2
     ((rc == 1)) && echo "Planner: the map is not a usable closed loop (wall gaps or an unclosed lap)." >&2
-    echo "Nothing was driven. Re-plan with different limits by hand, e.g." >&2
-    echo "  cd $PLANNER && $PLANNER_PY plan_raceline.py --map $map --out $out --margin 0.2" >&2
+    echo "Nothing was driven. Steering is already at the servo limits, so the usual fix is a smaller wall" >&2
+    echo "margin (default 0.05 m; 0.03 m is the mapping controller's narrow fallback), e.g." >&2
+    echo "  cd $PLANNER && $PLANNER_PY plan_raceline.py --map $map --out $out --margin 0.03" >&2
+    echo "If it is a wall-gap/closed-loop failure (exit 1), the map needs a cleaner mapping lap instead." >&2
     echo "then: $0 $ctrl $name --from drive" >&2
     exit 1
   fi
