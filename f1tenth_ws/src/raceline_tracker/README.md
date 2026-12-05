@@ -47,6 +47,21 @@ colcon --log-base log/car build --base-paths src --build-base build/car --instal
   --symlink-install --packages-select raceline_tracker
 ```
 
+## One command: map, plan, drive
+
+```bash
+car/scripts/map_plan_race.sh rt            # or pp; optional NAME, --from plan|drive, controller launch args
+```
+
+1. Starts bringup + bag + SLAM and the `rogue_mapping_car mapping_controller` (corridor mode). Release RB
+   once, then hold RB for the lap. Press Enter when done: the map is saved as `car/maps/NAME` and SLAM stops.
+2. Press Enter: `raceline_planner/plan_raceline.py` writes `car/maps/raceline_NAME/`. If it fails, nothing
+   drives and the script prints how to re-plan and resume with `--from drive`.
+3. Press Enter (car where mapping ended) or `s` (car back on the start line): starts AMCL + the chosen
+   controller on the new line. Hold RB to drive.
+
+Ctrl-C stops whatever controller the script started. Bringup keeps running; `stop_pp.sh` / `stop_rt.sh` stop all.
+
 ## Offline check (no ROS)
 
 ```bash
