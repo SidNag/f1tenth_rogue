@@ -22,21 +22,25 @@ Exit code 0 = drivable line written, 2 = infeasible with the current limits (plo
 2. **Raceline**: TUMFTM minimum curvature, iterative QP (`mincurv_iqp`: `trajectory_planning_helpers`
    `opt_min_curv` + the `iqp_handler` loop). Decision variable = lateral offset per point; cost =
    sum of squared curvature; constraints = stay inside the track minus `vehicle_width/2 + wall_margin`
-   and |curvature| <= `kappa_max = tan(max_steer_rad) / wheelbase`.
+   (plus `plan_buffer_m`) and -kappa_right <= curvature <= kappa_left, with kappa = tan(steer limit) / wheelbase
+   per direction (left turns positive).
    Two additions for small, tight SLAM tracks: widths are measured so that the car centre keeps the
    clearance to *any* wall (TUMFTM's normal-only bounds let the line clip convex corners), and if the
    final line is still too close to a wall the widths are re-measured around it and the IQP re-run.
 3. **Checks**: the line is rejected (exit 2) if its real curvature exceeds `kappa_max` (+5 %) or the
-   car centre gets closer than `vehicle_width/2 + wall_margin - 1 map cell` to a wall. If the QP itself
+   car centre gets closer than `vehicle_width/2 + wall_margin` (0.205 m, no slack) to a wall. If the QP itself
    is infeasible, it solves again without the curvature limit and reports the steering the track needs.
 
 ## Parameters (`config/default.yaml`; override with `--config my.yaml` or the CLI flags)
 | key | default | meaning |
 |---|---|---|
 | `start_pose` / `--start X Y YAW` | `[0, 0, 0]` | map-frame start pose. slam_toolbox's map origin is where mapping started, so the default is the start line facing +x. Sets driving direction. |
-| `max_steer_rad` / `--max-steer` | 0.20 | steering used for the curvature limit (right lock is only ~0.23 rad) -> kappa_max 0.59 1/m, R 1.7 m |
-| `wall_margin` / `--margin` | 0.25 | gap between the car's side and the wall (car centre >= 0.40 m from walls) |
-| `vehicle_width`, `wheelbase` | 0.30, 0.34 | car |
+| `max_steer_left_rad` / `--max-steer-left` | 0.34 | left steering limit -> kappa_left 1.04 1/m, R 0.96 m |
+| `max_steer_right_rad` / `--max-steer-right` | 0.23 | right steering limit -> kappa_right 0.69 1/m, R 1.46 m |
+| `max_steer_rad` / `--max-steer` | null | one limit for both directions instead (old behaviour) |
+| `wall_margin` / `--margin` | 0.05 | gap between the car's side and the wall (car centre >= 0.205 m from walls), as in the mapping controller |
+| `vehicle_width`, `wheelbase` | 0.31, 0.34 | mapping controller's collision model |
+| `plan_buffer_m` | 0.05 | extra clearance the QP plans with so map rounding can't undercut the 0.205 m check |
 | `seal_wall_gaps_m` | 0.6 | close wall gaps up to this width; keep below the narrowest corridor |
 | `speed_profile.speed` / `--speed` | 1.0 | constant speed written to the CSVs |
 
@@ -70,5 +74,10 @@ pip install -r requirements.txt && pip install --no-deps trajectory-planning-hel
 | `sid/maps/track` (older, warped) | rejected: free space does not close around the island |
 | synthetic 6 m stadium, 1.6 m corridor, tight ends | infeasible at 0.20 rad: needs 0.32 rad (18 deg) |
 | synthetic wavy oval | OK, curvature limit active |
+
+Re-checked 2026-12-05 on the car (Jetson) with the mapping-controller defaults (0.31 m car, 0.05 m margin,
+steer 0.34 L / 0.23 R): `track_v2` OK, lap 52.3 m, right peak 0.40 1/m, min clearance 0.224 m;
+`track_share_20261202_195150` (9 m all-left loop) OK, left peak 0.99 1/m, min clearance 0.224 m.
+`--max-steer-right 0.15` on track_v2 keeps the right peak at 0.41 <= 0.44 1/m (sign convention checked).
 
 Third-party: `trajectory_planning_helpers` (TUM FTM, LGPL-3.0) is used as an installed library, not copied.

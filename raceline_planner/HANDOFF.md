@@ -34,7 +34,8 @@ pip install --no-deps trajectory-planning-helpers==0.79   # --no-deps: it pins q
 
 # plan
 python3 raceline_planner/plan_raceline.py --map sid/maps/track_v2.yaml
-#   options: --start X Y YAW   --max-steer 0.20   --margin 0.25   --speed 1.0   --config my.yaml   --out DIR
+#   options: --start X Y YAW   --max-steer-left 0.34   --max-steer-right 0.23   (or --max-steer R for both)
+#            --margin 0.05   --speed 1.0   --config my.yaml   --out DIR
 
 # optional offline check of the result
 python3 raceline_planner/check_pp.py --map sid/maps/track_v2.yaml \
@@ -67,8 +68,8 @@ To drive the line, set `waypoint_file` in `pp_car.yaml` (or pass it to `start_pp
    periodic cubic smoothing spline (RMS deviation `smoothing_sigma_m`) and resample every
    `stepsize_reg` = 0.20 m.
 7. **Widths for the QP.** Cast rays along each point's right and left normal. The rays don't stop at
-   the wall: they stop where the car centre would get closer than `vehicle_width/2 + wall_margin`
-   (0.40 m) to *any* wall. Then 0.40 m is added back, because TUMFTM subtracts w_veh/2 again. A ray
+   the wall: they stop where the car centre would get closer than `vehicle_width/2 + wall_margin +
+   plan_buffer_m` (0.155 + 0.05 + 0.05 = 0.255 m) to *any* wall. Then 0.255 m is added back, because TUMFTM subtracts w_veh/2 again. A ray
    straight to the wall misses convex corners (the island corner is diagonal to the normal), and the
    line would clip them. If a centerline point is itself too close to a wall, the bounds are one-sided
    so the QP has to move the line into the safe zone.
@@ -83,15 +84,19 @@ This is TUMFTM's `mincurv_iqp` (Heilmeier et al. 2019, DOI 10.1080/00423114.2019
   are held fixed, so x″ and y″ are linear in α. With the first derivatives linearised around the
   reference, κ ≈ A·α + b, which makes the cost a QP: αᵀHα + fᵀα.
 - **Constraints (linear):** −(w_left − w_veh/2) ≤ αᵢ ≤ w_right − w_veh/2, with w_veh = vehicle_width +
-  2·wall_margin = 0.80 m, and |κᵢ| ≤ κ_max = tan(`max_steer_rad`)/`wheelbase` = tan(0.20)/0.34 = 0.59 1/m
-  (R ≈ 1.7 m), using the linearised κ.
+  2·(wall_margin + plan_buffer_m) = 0.51 m, and −κ_right ≤ κᵢ ≤ κ_left (left turns positive), using the
+  linearised κ. κ_left = tan(`max_steer_left_rad`)/`wheelbase` = tan(0.34)/0.34 = 1.04 1/m (R 0.96 m),
+  κ_right = tan(`max_steer_right_rad`)/`wheelbase` = tan(0.23)/0.34 = 0.69 1/m (R 1.46 m). The QP uses
+  95 % of each (`kappa_tolerance`) so linearisation error can't push the final line past the limit.
+  `tph.opt_min_curv` only takes one symmetric bound, so `KappaBounds` is a float that equals κ_left
+  and whose negation is −κ_right (see its docstring; the final check verifies each side).
 - **Solver:** `quadprog` inside `tph.opt_min_curv`, with about 270 variables on our 53 m track.
 - **Iteration ("i" in IQP):** the linearisation only holds near the reference. So: solve, shrink the
   step on the first `iqp_iters_min` = 3 iterations, move the reference onto the solution, rebuild the
   splines and normals, and solve again. Stop when the curvature linearisation error is below
   `iqp_curverror_allowed` (0.01 rad/m) or after `iqp_iters_max` = 20. Track widths move with the
   reference as in TUMFTM: w_r −= α, w_l += α, then interpolated.
-- **Corner fix (ours):** if the final line is closer than 0.40 m − 1 map cell to a wall, the widths
+- **Corner fix (ours):** if the final line is closer than 0.205 m to a wall (strict, no slack), the widths
   are re-measured on the map around the line and the IQP runs again, up to 4 passes. On track_fixed
   this took 2 passes.
 - The final line is interpolated every `stepsize_interp_after_opt` = 0.10 m. Heading and curvature
@@ -101,8 +106,9 @@ This is TUMFTM's `mincurv_iqp` (Heilmeier et al. 2019, DOI 10.1080/00423114.2019
 The line is rejected (exit 2) if any of these happen:
 - The QP is infeasible ("constraints are inconsistent"). The planner then re-solves with no curvature
   limit and reports the steering the track really needs, e.g. "needs 0.98 1/m (steer 0.322 rad = 18.4 deg)".
-- The real peak curvature is above κ_max by more than `kappa_tolerance` (5 %).
-- The car centre comes closer to a wall than 0.40 m − 1 cell.
+- The real curvature goes above κ_left on a left turn or below −κ_right on a right turn (no slack).
+- The car centre comes closer to a wall than `vehicle_width/2 + wall_margin` = 0.205 m (no slack; the
+  0.05 m `plan_buffer_m` the QP plans with is what absorbs map rounding).
 
 ### 4.4 Speed
 Constant for now (`speed_profile.speed`, 1.0 m/s). See section 7.
@@ -112,7 +118,7 @@ Constant for now (`speed_profile.speed`, 1.0 m/s). See section 7.
 |---|---|---|
 | `<name>_raceline.csv` | `x,y,v`, every 0.1 m, closed loop (last point ≠ first) | pure pursuit `waypoint_file` |
 | `<name>_raceline_tum.csv` | `s_m; x_m; y_m; psi_rad; kappa_radpm; vx_mps; ax_mps2`, `; ` separated, first point repeated at the end with s = lap length | TUMFTM format: speed scheduling, RL, data analysis |
-| `<name>_reftrack.csv` | `x,y,w_tr_right,w_tr_left` (widths include the +0.40 m, see 4.1 step 7) | what went into the QP |
+| `<name>_reftrack.csv` | `x,y,w_tr_right,w_tr_left` (widths include the +0.255 m, see 4.1 step 7) | what went into the QP |
 | `<name>_map.png` | map, sealed drivable region, allowed car-centre band, centerline, raceline coloured by \|κ\|, start arrow | check it visually |
 | `<name>_profiles.png` | κ vs s (raceline and centerline, ±limit), car-centre-to-wall distance vs s, speed vs s | check limits |
 | `<name>_summary.yaml` | lap length, peak κ and steer, min wall clearance, passes, feasible / reason | logging |
@@ -124,9 +130,12 @@ mostly negative there.
 ## 6. Parameters you'll actually change
 | key / flag | default | notes |
 |---|---|---|
-| `max_steer_rad` / `--max-steer` | 0.20 | Sets κ_max. Kept conservative because car3's right lock is only ~0.23 rad (~13°) vs ~20° left. Raise it only after the right side is fixed. |
-| `wall_margin` / `--margin` | 0.25 | Gap from the car's side to the wall |
-| `vehicle_width`, `wheelbase` | 0.30, 0.34 | car3 |
+| `max_steer_left_rad` / `--max-steer-left` | 0.34 | Left servo limit (~19.5°) -> κ_left 1.04 1/m |
+| `max_steer_right_rad` / `--max-steer-right` | 0.23 | Right servo limit (~13.2°, VESC clamp) -> κ_right 0.69 1/m |
+| `max_steer_rad` / `--max-steer` | null | If set, one limit for both directions (old behaviour) |
+| `wall_margin` / `--margin` | 0.05 | Padding from the car's side to the wall, same as the mapping controller's normal mode |
+| `vehicle_width`, `wheelbase` | 0.31, 0.34 | Mapping controller's collision model -> car centre ≥ 0.205 m from walls |
+| `plan_buffer_m` | 0.05 | Extra clearance the QP plans with (≥ 1 map cell); the check itself has no slack |
 | `start_pose` / `--start` | 0 0 0 | Set this if mapping didn't start on the start line, or to flip the direction (yaw + π) |
 | `seal_wall_gaps_m` | 0.6 | Raise it if you get "does not loop around an island". Keep it below the narrowest corridor. |
 | `smoothing_sigma_m` | 0.10 | Smoother initial centerline (helps the IQP converge) |
@@ -152,8 +161,10 @@ grip and motor).
 ## 9. Limits and open items
 - **Untested on curve3_1119** (map only on the car), **in the ROS sim**, and **on the car**. It isn't
   installed on the Jetson yet, and quadprog may need to build from source there (`build-essential`).
-- The minimum wall clearance comes out at 0.35 m instead of 0.40 m: 1 map cell (5 cm) of rounding is
-  allowed.
+- Defaults follow the mapping controller's collision model (31 cm car, 5 cm padding, 0.205 m from
+  centre to wall). The line is planned to 0.255 m and rejected below 0.205 m. Steering limits are the
+  full servo limits, so a tight corner can leave the tracker little steering headroom for feedback;
+  pass smaller `--max-steer-left/right` if it saturates.
 - Pure pursuit cuts corners. In the offline replay the car centre got to 0.30 m from the island
   corner. Keep the margin unless the lookahead gets smaller.
 - If SLAM sees out through a wall gap wider than `seal_wall_gaps_m`, the drivable region includes
