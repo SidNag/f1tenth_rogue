@@ -4,7 +4,12 @@ Same interfaces as ece484_racing/pure_pursuit.py, so it is a drop-in alternative
   pose      TF map_frame -> base_frame (AMCL on the car), stale/missing -> speed 0
   output    AckermannDriveStamped on drive_topic (/drive -> ackermann_mux navigation input)
   deadman   drives only while joystick button deadman_button (RB = 5) is held; releasing it
-            resets progress so the car can be carried back and restarted
+            resets progress so the car can be carried back and restarted. As in
+            rogue_mapping_car's mapping_controller, RB must be released once after start, and
+            holding LB (manual teleop) counts as not held.
+  launch    speed is shaped like mapping_controller (ece484_racing/startup_profile.py): 2.0 m/s
+            kick for up to 0.8 s from rest, decay (tau 0.6 s) to the target, re-kick on a motor
+            stall (max 2), speed 0 without fresh /sensors/core telemetry. use_startup_profile.
   speed     CSV speed column (use_csv_speed) or the `speed` parameter, times speed_scale
 
 Steering (see core.py):
@@ -17,6 +22,7 @@ x,y[,v] CSV (curvature is then computed from x,y). Debug: ~/ref (Marker at the p
 """
 import math
 import signal
+import time
 
 import rclpy
 from ackermann_msgs.msg import AckermannDriveStamped
@@ -30,7 +36,9 @@ from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
 from sensor_msgs.msg import Joy
 from std_msgs.msg import Float32MultiArray
+from ece484_racing.startup_profile import StartupProfile
 from tf2_ros import Buffer, TransformListener
+from vesc_msgs.msg import VescStateStamped
 from visualization_msgs.msg import Marker
 
 from raceline_tracker.core import Tracker, load_path
@@ -67,6 +75,15 @@ class RacelineTracker(Node):
         rate_hz = float(p('rate_hz', 50.0).value)
         self.use_deadman = bool(p('use_deadman', True).value)
         self.deadman_button = int(p('deadman_button', 5).value)
+        self.override_button = int(p('override_button', 4).value)   # LB: manual teleop
+        self.use_startup_profile = bool(p('use_startup_profile', True).value)
+        self.profile = StartupProfile(
+            boost_speed=float(p('startup_boost_speed', 2.0).value),
+            boost_duration=float(p('startup_boost_duration', 0.8).value),
+            decay_tau=float(p('startup_decay_tau', 0.6).value),
+            erpm_gain=float(p('speed_to_erpm_gain', 4614.0).value),
+            logger=lambda m: self.get_logger().warn(m))
+        motor_topic = p('motor_topic', '/sensors/core').value
         joy_topic = p('joy_topic', '/joy').value
         self.tf_timeout = float(p('tf_timeout', 0.3).value)
         self.max_cte = float(p('max_cte', 1.0).value)  # stop if this far off the line
@@ -89,6 +106,7 @@ class RacelineTracker(Node):
         self.finished = False
         self.last_pose = None
         self.last_joy = None
+        self.rb_released_since_start = False
         self.cmd_speed = 0.0
         self.off_line = False
 
@@ -101,6 +119,8 @@ class RacelineTracker(Node):
         self.path_pub = self.create_publisher(Path, '~/path', latched)
         if self.use_deadman:
             self.create_subscription(Joy, joy_topic, self.joy_cb, 10)
+        if self.use_startup_profile:
+            self.create_subscription(VescStateStamped, motor_topic, self.motor_cb, 10)
         self.path_msg = self.make_path_msg()
         self.publish_path()
         self.create_timer(1.0, self.publish_path)
@@ -112,15 +132,30 @@ class RacelineTracker(Node):
             f'{math.atan(wheelbase * abs(self.tr.kappa).max()):.3f} rad); '
             f'speed={"CSV" if self.use_csv_speed else self.speed} x{self.speed_scale}; '
             f'k_cte={gains["k_cte"]} k_soft={gains["k_soft"]} k_heading={gains["k_heading"]} '
-            f'ff_preview={gains["ff_preview"]}; steer limits L {self.max_left_steer} / R {self.max_right_steer}; deadman={self.use_deadman}')
+            f'ff_preview={gains["ff_preview"]}; steer limits L {self.max_left_steer} / R {self.max_right_steer}; deadman={self.use_deadman}; '
+            f'startup_profile={self.use_startup_profile} ({self.profile.boost_speed} m/s <= '
+            f'{self.profile.boost_duration} s, tau {self.profile.decay_tau} s)')
+        if self.use_deadman:
+            self.get_logger().info('Release RB once, then hold RB to drive')
 
     # ------------------------------------------------------------------ inputs
     def joy_cb(self, msg):
-        held = len(msg.buttons) > self.deadman_button and msg.buttons[self.deadman_button] == 1
+        b = msg.buttons
+        rb = len(b) > self.deadman_button and b[self.deadman_button] == 1
+        if len(b) > self.deadman_button and not rb:
+            self.rb_released_since_start = True
+        lb = len(b) > self.override_button and b[self.override_button] == 1
+        held = self.rb_released_since_start and rb and not lb
         was_held = self.last_joy is not None and self.last_joy[1]
         if was_held and not held:
             self.reset_progress()
+            self.profile.reset(reset_budget=True)
+        elif held and not was_held:
+            self.profile.on_engage()
         self.last_joy = (self.get_clock().now(), held)
+
+    def motor_cb(self, msg):
+        self.profile.on_motor(msg.state.speed, msg.state.fault_code, time.monotonic())
 
     def reset_progress(self):
         if self.finished:
@@ -189,6 +224,8 @@ class RacelineTracker(Node):
 
         if not self.deadman_ok():
             speed = 0.0
+        elif self.use_startup_profile:
+            speed = self.profile.command(speed, time.monotonic())
         self.cmd_speed = speed
         self.publish_drive(speed, steer)
         self.publish_marker(*info['foot'])
@@ -198,6 +235,8 @@ class RacelineTracker(Node):
 
     # ---------------------------------------------------------------- outputs
     def publish_drive(self, speed, steer):
+        if speed <= 0.0:
+            self.profile.cancel()  # any stop cancels the startup profile, as in mapping_controller
         msg = AckermannDriveStamped()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = self.base_frame

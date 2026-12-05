@@ -31,3 +31,11 @@ raceline_tracker:
     stop_dist: 0.3
     search_window: 50
     relocalize_dist: 1.0
+    # Speed shaping copied from rogue_mapping_car/mapping_controller (ece484_racing/startup_profile.py):
+    use_startup_profile: true  # false = publish the target speed directly (old behaviour)
+    startup_boost_speed: 2.0   # m/s kick on every launch from rest (motor < 0.2 m/s)
+    startup_boost_duration: 0.8  # s max; ends after 0.5 s once the motor turns (> 0.2 m/s for 0.1 s)
+    startup_decay_tau: 0.6     # s, exponential decay from the kick to the target speed
+    speed_to_erpm_gain: 4614.0 # car/config/vesc_car.yaml, converts /sensors/core ERPM to m/s
+    motor_topic: /sensors/core # no telemetry for 0.5 s or a VESC fault -> speed 0
+    override_button: 4         # LB held = manual teleop, controller treats RB as released

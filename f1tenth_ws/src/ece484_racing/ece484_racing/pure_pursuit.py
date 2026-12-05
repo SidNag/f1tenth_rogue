@@ -15,7 +15,14 @@ How it works (one control tick, run at `rate_hz`):
   6. Steering for a kinematic bicycle: delta = atan(wheelbase * kappa),
      clamped to +-max_steer.
   7. Safety: if the pose is missing/stale, or the deadman button is not held
-     (when use_deadman is true), publish speed 0.
+     (when use_deadman is true), publish speed 0. As in rogue_mapping_car's
+     mapping_controller, RB must be released once after the node starts before it
+     arms, and holding LB (manual teleop) also counts as not held.
+  8. Speed command (use_startup_profile, default true): the target speed is shaped
+     like mapping_controller does (startup_profile.py): a 2.0 m/s kick for up to
+     0.8 s from rest, exponential decay (tau 0.6 s) to the target, the same kick
+     again if the motor stalls while cruising (at most twice), and speed 0 without
+     fresh /sensors/core motor telemetry. Lookahead uses the target speed.
 
 Outputs: AckermannDriveStamped on `drive_topic`, a sphere Marker at the goal
 point on ~/lookahead, and the waypoint path as nav_msgs/Path on ~/path, so you
@@ -38,6 +45,7 @@ import csv
 import math
 import os
 import signal
+import time
 
 import numpy as np
 import rclpy
@@ -52,7 +60,10 @@ from rclpy.qos import DurabilityPolicy, QoSProfile
 from rclpy.time import Time
 from sensor_msgs.msg import Joy
 from tf2_ros import Buffer, TransformListener
+from vesc_msgs.msg import VescStateStamped
 from visualization_msgs.msg import Marker
+
+from ece484_racing.startup_profile import StartupProfile
 
 
 def load_waypoints(path):
@@ -108,6 +119,15 @@ class PurePursuit(Node):
         rate_hz = float(p('rate_hz', 50.0).value)
         self.use_deadman = bool(p('use_deadman', False).value)
         self.deadman_button = int(p('deadman_button', 5).value)
+        self.override_button = int(p('override_button', 4).value)   # LB: manual teleop
+        self.use_startup_profile = bool(p('use_startup_profile', True).value)
+        self.profile = StartupProfile(
+            boost_speed=float(p('startup_boost_speed', 2.0).value),
+            boost_duration=float(p('startup_boost_duration', 0.8).value),
+            decay_tau=float(p('startup_decay_tau', 0.6).value),
+            erpm_gain=float(p('speed_to_erpm_gain', 4614.0).value),
+            logger=lambda m: self.get_logger().warn(m))
+        motor_topic = p('motor_topic', '/sensors/core').value
         joy_topic = p('joy_topic', '/joy').value
         self.tf_timeout = float(p('tf_timeout', 0.2).value)
         self.search_window = int(p('search_window', 50).value)
@@ -133,6 +153,7 @@ class PurePursuit(Node):
             self.get_logger().warn('use_csv_lookahead is true but the CSV has no ld column; ignoring')
             self.use_csv_lookahead = False
         self.last_joy = None      # (time, button_held)
+        self.rb_released_since_start = False
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -142,6 +163,8 @@ class PurePursuit(Node):
         self.path_pub = self.create_publisher(Path, '~/path', latched)
         if self.use_deadman:
             self.create_subscription(Joy, joy_topic, self.joy_cb, 10)
+        if self.use_startup_profile:
+            self.create_subscription(VescStateStamped, motor_topic, self.motor_cb, 10)
 
         self.path_msg = self.make_path_msg()
         self.publish_path()
@@ -150,15 +173,30 @@ class PurePursuit(Node):
         self.get_logger().info(
             f'Loaded {self.n} waypoints from {self.waypoint_file}; speed={self.speed} m/s, '
             f'Ld={self.lookahead_min}+{self.lookahead_gain}*v, deadman={self.use_deadman}, '
-            f'closed_loop={self.closed_loop}, csv_lookahead={self.use_csv_lookahead}')
+            f'closed_loop={self.closed_loop}, csv_lookahead={self.use_csv_lookahead}, '
+            f'startup_profile={self.use_startup_profile} '
+            f'({self.profile.boost_speed} m/s <= {self.profile.boost_duration} s, tau {self.profile.decay_tau} s)')
+        if self.use_deadman:
+            self.get_logger().info('Release RB once, then hold RB to drive')
 
     # ------------------------------------------------------------------ inputs
     def joy_cb(self, msg):
-        held = len(msg.buttons) > self.deadman_button and msg.buttons[self.deadman_button] == 1
+        b = msg.buttons
+        rb = len(b) > self.deadman_button and b[self.deadman_button] == 1
+        if len(b) > self.deadman_button and not rb:
+            self.rb_released_since_start = True
+        lb = len(b) > self.override_button and b[self.override_button] == 1
+        held = self.rb_released_since_start and rb and not lb
         was_held = self.last_joy is not None and self.last_joy[1]
         if was_held and not held:
             self.reset_progress()  # deadman released: next run starts with a fresh search
+            self.profile.reset(reset_budget=True)
+        elif held and not was_held:
+            self.profile.on_engage()
         self.last_joy = (self.get_clock().now(), held)
+
+    def motor_cb(self, msg):
+        self.profile.on_motor(msg.state.speed, msg.state.fault_code, time.monotonic())
 
     def reset_progress(self):
         """Forget where we were on the path (e.g. the car was carried back to the start)."""
@@ -284,11 +322,15 @@ class PurePursuit(Node):
 
         if not self.deadman_ok():
             speed = 0.0
+        elif self.use_startup_profile:
+            speed = self.profile.command(speed, time.monotonic())
         self.publish_drive(speed, steer)
         self.publish_marker(gx, gy)
 
     # ---------------------------------------------------------------- outputs
     def publish_drive(self, speed, steer):
+        if speed <= 0.0:
+            self.profile.cancel()  # any stop cancels the startup profile, as in mapping_controller
         msg = AckermannDriveStamped()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = self.base_frame
