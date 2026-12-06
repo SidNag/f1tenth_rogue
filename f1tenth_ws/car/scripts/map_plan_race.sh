@@ -22,7 +22,8 @@
 #            started, which also sets the driving direction).
 #   3 drive  writes car/maps/NAME.start (AMCL initial pose) and runs start_pp.sh / start_rt.sh on the new
 #            line. Hold RB to drive. Stop with stop_pp.sh / stop_rt.sh.
-# Ctrl-C at any point stops whichever controller this script started (bringup keeps running).
+# Ctrl-C at any point stops everything this run started (controllers, bags, SLAM, and bringup if this
+# run started it). Rerunning cleans up leftovers from an interrupted run and reuses a running bringup.
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 SCRIPTS=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 PLANNER=${PLANNER:-$(dirname -- "$WS_ROOT")/raceline_planner}
@@ -44,17 +45,33 @@ say()   { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 pause() { printf '\n\033[1m>> %s\033[0m ' "$*"; read -r REPLY || exit 1; }
 locked() { ( lock_jobs && "$@" ); }   # run a common.sh job function under the job lock
 
-started=()
+started=()   # jobs this run started, stopped in reverse order on Ctrl-C
+stop_started() {
+  local i
+  for ((i = ${#started[@]} - 1; i >= 0; i--)); do locked stop_job "${started[i]}"; done
+  started=()
+}
+forget() {  # drop a job from started[] after stopping it ourselves
+  local keep=() j
+  for j in "${started[@]}"; do [[ $j == "$1" ]] || keep+=("$j"); done
+  started=("${keep[@]}")
+}
 cleanup() {
-  echo; echo "Interrupted: stopping controllers this script started (bringup keeps running)."
-  for j in "${started[@]}"; do locked stop_job "$j"; done
+  trap '' INT TERM
+  echo; echo "Interrupted: stopping everything this run started (${started[*]:-nothing})."
+  stop_started
   exit 130
 }
 trap cleanup INT TERM
 
 setup_ros || exit 1
-for j in mapping_auto pp rt; do
-  if job_running "$j"; then echo "$j is already running. Stop it first." >&2; exit 1; fi
+# Leftovers from an earlier run that was interrupted: controllers and SLAM must not run twice.
+# Bringup (teleop/VESC/lidar) is reused if it is already up.
+for j in mapping_auto pp ppbag rt rtbag slam bag; do
+  if job_running "$j"; then
+    echo "Stopping leftover $j from an earlier run."
+    locked stop_job "$j" || { echo "Could not stop $j; stop it by hand." >&2; exit 1; }
+  fi
 done
 [[ -x $PLANNER_PY ]] || { echo "Planner python $PLANNER_PY not found (see raceline_planner/README.md)." >&2; exit 1; }
 [[ -f $PLANNER/plan_raceline.py ]] || { echo "Planner not found in $PLANNER." >&2; exit 1; }
@@ -83,25 +100,40 @@ if [[ $from == map ]]; then
   echo "Put the car at the start line, pointing in the driving direction. That pose becomes the map origin"
   echo "and sets the raceline's direction."
   pause "Press Enter to start bringup + SLAM (car will NOT move yet)"
-  "$SCRIPTS/start_mapping.sh" || exit 1
-  wait_topic /scan 30 || { echo "No /scan after 30 s. See $LOGS/bringup.log" >&2; exit 1; }
-  wait_topic /map 30 || { echo "No /map after 30 s. See $LOGS/slam.log" >&2; exit 1; }
+  if job_running bringup; then
+    echo "Reusing the bringup that is already running."
+  else
+    locked start_bringup || exit 1
+    started+=(bringup)
+    sleep 8
+    job_running bringup || { echo "bringup exited. See $LOGS/bringup.log" >&2; cleanup; }
+  fi
+  wait_topic /scan 30 || { echo "No /scan after 30 s. See $LOGS/bringup.log" >&2; cleanup; }
+  # same bag and SLAM as start_mapping.sh
+  locked start_job bag ros2 bag record -o "$BAGS/map_$(date +%Y%m%d_%H%M%S)" \
+    /scan /odom /tf /tf_static /sensors/core /joy \
+    /drive /ackermann_cmd /commands/motor/speed /rosout /map /commands/servo/position
+  started+=(bag)
+  locked start_job slam ros2 launch slam_toolbox online_async_launch.py \
+    "slam_params_file:=$CONFIG/slam_car.yaml" use_sim_time:=false
+  started+=(slam)
+  wait_topic /map 30 || { echo "No /map after 30 s. See $LOGS/slam.log" >&2; cleanup; }
   locked start_job mapping_auto ros2 run rogue_mapping_car mapping_controller --ros-args \
     -p base_frame:=base_link -p use_sim_time:=false -p shadow_mode:=false -p wall_follow_side:=corridor
   started+=(mapping_auto)
   sleep 2
-  job_running mapping_auto || { echo "mapping_controller exited. See $LOGS/mapping_auto.log" >&2; exit 1; }
+  job_running mapping_auto || { echo "mapping_controller exited. See $LOGS/mapping_auto.log" >&2; cleanup; }
   echo
   echo "Mapping controller is live. Release RB once, then HOLD RB to drive. Release RB = stop, LB = manual."
   echo "Drive one full lap and a little past the start so SLAM closes the loop. Log: $LOGS/mapping_auto.log"
   pause "Release RB, then press Enter when the lap is done to stop the controller and save the map"
-  locked stop_job mapping_auto; started=()
+  locked stop_job mapping_auto; forget mapping_auto
   end_pose=$(slam_pose)
   echo "Car's final SLAM pose: ${end_pose:-unknown}"
   "$SCRIPTS/save_map.sh" "$name" || { echo "Saving the map failed; SLAM is still running." >&2; exit 1; }
   [[ -f $map ]] || { echo "Map file $map was not written." >&2; exit 1; }
-  locked stop_job slam
-  locked stop_job bag
+  locked stop_job slam; forget slam
+  locked stop_job bag; forget bag
   echo "Saved $map (bringup still running)."
 fi
 
@@ -120,6 +152,7 @@ if [[ $from != drive ]]; then
     echo "  cd $PLANNER && $PLANNER_PY plan_raceline.py --map $map --out $out --margin 0.03" >&2
     echo "If it is a wall-gap/closed-loop failure (exit 1), the map needs a cleaner mapping lap instead." >&2
     echo "then: $0 $ctrl $name --from drive" >&2
+    echo "Bringup is left running for that." >&2
     exit 1
   fi
 fi
@@ -131,10 +164,10 @@ csv_rt="$out/${name}_raceline_tum.csv"
 csv=$([[ $ctrl == pp ]] && echo "$csv_pp" || echo "$csv_rt")
 [[ -f $csv ]] || { echo "Raceline $csv not found." >&2; exit 1; }
 echo "Raceline: $csv   (plots: $out/${name}_map.png)"
-echo "AMCL needs to know where the car is now:"
+echo "Localization needs to know where the car is now:"
 echo "  Enter = the car is still where the mapping lap ended (${end_pose:-unknown: only known right after mapping})"
 echo "  s     = the car is back at the mapping start line, same heading (x:=0.0 y:=0.0 yaw:=0.0)"
-pause "Press Enter or s, then Enter to start AMCL + $ctrl (car only moves while RB is held)"
+pause "Press Enter or s, then Enter to start localization + $ctrl (car only moves while RB is held)"
 if [[ ${REPLY,,} == s || -z $end_pose ]]; then
   [[ -z $end_pose && ${REPLY,,} != s ]] && echo "End pose unknown; using the start line (0, 0, 0)."
   pose="x:=0.0 y:=0.0 yaw:=0.0"
@@ -145,12 +178,12 @@ echo "$pose" > "${map%.yaml}.start"
 echo "Initial pose: $pose (saved to ${map%.yaml}.start)"
 if ! job_running bringup; then
   locked start_bringup
-  wait_topic /scan 30 || { echo "No /scan after 30 s. See $LOGS/bringup.log" >&2; exit 1; }
+  started+=(bringup)
+  wait_topic /scan 30 || { echo "No /scan after 30 s. See $LOGS/bringup.log" >&2; cleanup; }
 fi
-"$SCRIPTS/start_$ctrl.sh" "$map" "$csv" "${launch_args[@]}" || exit 1
-started+=("$ctrl")
+"$SCRIPTS/start_$ctrl.sh" "$map" "$csv" "${launch_args[@]}" || cleanup
+started+=("$ctrl" "${ctrl}bag")
 echo
 echo "Running. Check RViz/Foxglove that the scan lines up with the map, then HOLD RB to drive."
-echo "Log: $LOGS/$ctrl.log   Stop: car/scripts/stop_$ctrl.sh  (or Ctrl-C here, which stops $ctrl and its bag)"
-trap 'echo; locked stop_job "$ctrl"; locked stop_job "${ctrl}bag"; exit 0' INT TERM
+echo "Log: $LOGS/$ctrl.log   Stop: Ctrl-C here (stops ${started[*]})"
 tail -n +1 -f "$LOGS/$ctrl.log"
