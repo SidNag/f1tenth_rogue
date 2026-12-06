@@ -119,7 +119,8 @@ if [[ $from == map ]]; then
   started+=(slam)
   wait_topic /map 30 || { echo "No /map after 30 s. See $LOGS/slam.log" >&2; cleanup; }
   locked start_job mapping_auto ros2 run rogue_mapping_car mapping_controller --ros-args \
-    -p base_frame:=base_link -p use_sim_time:=false -p shadow_mode:=false -p wall_follow_side:=corridor
+    -p base_frame:=base_link -p use_sim_time:=false -p shadow_mode:=false -p wall_follow_side:=corridor \
+    -p "steering_file:=$CONFIG/steering.yaml"
   started+=(mapping_auto)
   sleep 2
   job_running mapping_auto || { echo "mapping_controller exited. See $LOGS/mapping_auto.log" >&2; cleanup; }
@@ -141,7 +142,13 @@ fi
 if [[ $from != drive ]]; then
   say "Step 2/3: plan the min-curvature raceline"
   pause "Press Enter to plan on $map"
-  (cd "$PLANNER" && "$PLANNER_PY" plan_raceline.py --map "$map" --out "$out")
+  steer_args=()
+  if [[ -f $CONFIG/steering.yaml ]]; then   # measured steering limits (steer_calibrate)
+    read -r sl sr < <(python3 -c "import yaml,sys; d=yaml.safe_load(open(sys.argv[1])); print(d['max_left_steer'], d['max_right_steer'])" "$CONFIG/steering.yaml")
+    steer_args=(--max-steer-left "$sl" --max-steer-right "$sr")
+    echo "Steering limits from $CONFIG/steering.yaml: left $sl rad, right $sr rad"
+  fi
+  (cd "$PLANNER" && "$PLANNER_PY" plan_raceline.py --map "$map" --out "$out" "${steer_args[@]}")
   rc=$?
   if ((rc != 0)); then
     echo >&2

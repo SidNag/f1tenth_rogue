@@ -189,7 +189,7 @@ class MappingBehavior(unittest.TestCase):
         points=self.corridor(left=1.,right=1.)
         self.n.scan=LaserScan();self.n.scan_to_points=lambda scan:points
         original=self.n.evaluate_path; target=[targets[0]]
-        def rank(steer,points,margin=None):
+        def rank(steer,points,margin=None,delayed=None):
             result=original(steer,points,margin=margin)
             return None if result is None else (result[0]-1000*abs(steer-target[0]),result[1])
         self.n.evaluate_path=rank
@@ -425,15 +425,33 @@ class MappingBehavior(unittest.TestCase):
         self.assertTrue(all(self.n.evaluate_path(a,points,margin=.03) is None for a in old))
         self._assert_narrow_recovery(points)
 
-    def test_infeasible_recorded_pose_remains_stopped(self):
+    def test_recorded_no_arc_pose_uses_delayed_turn(self):
+        # No constant-steering arc is clear here (formerly 'infeasible, remains stopped'), but
+        # holding the current steering for 0.3 m and then turning left is (footprint + margin checked).
         points=np.load(Path(__file__).parent / 'data/recorded_infeasible_stop_points.npz')['points']
+        for c in self.n.steering_candidates():
+            self.assertIsNone(self.n.evaluate_path(c, points, margin=self.n.narrow_safety_margin))
+        self.arm();self.n.scan=LaserScan()
+        self.n.scan.header.stamp=self.n.get_clock().now().to_msg()
+        self.n.last_scan_time=time.monotonic()
+        self.n.scan_to_points=lambda scan:points
+        self.n.control_loop()
+        self.assertIsNotNone(self.n.delayed_turn)
+        self.assertGreater(self.n.delayed_turn[1], 0.0)
+        self.assertIsNotNone(self.n.evaluate_path(self.n.last_steer, points, margin=self.n.active_safety_margin,
+                                                  delayed=self.n.delayed_turn))
+
+    def test_wall_ahead_remains_stopped(self):
+        # A wall 0.45 m ahead spanning the whole view: no arc and no delayed turn fits.
+        ys = np.linspace(-2.0, 2.0, 400)
+        points = np.column_stack((np.full_like(ys, 0.45), ys))
         self.arm();self.n.scan=LaserScan()
         self.n.scan.header.stamp=self.n.get_clock().now().to_msg()
         self.n.last_scan_time=time.monotonic()
         self.n.scan_to_points=lambda scan:points
         self.n.control_loop()
         self.assertEqual(self.n.last_command_speed,0.)
-        self.assertFalse(self.n.startup_boost_pending)
+        self.assertIsNone(self.n.delayed_turn)
 
     def test_stationary_steering_waits_for_motor_to_stop(self):
         points = np.load(Path(__file__).parent / 'data/narrow_corner_points.npz')['points']

@@ -77,13 +77,38 @@ class MappingController(Node):
             raise ValueError('startup_boost_speed must be between cruise speed and 2.0 m/s')
         if not (math.isfinite(self.startup_boost_duration) and 0 <= self.startup_boost_duration <= 1.0):
             raise ValueError('startup_boost_duration must be within 0 to 1.0 seconds')
+        # Steering limits are REAL wheel angles. steering_file (car/config/steering.yaml, written by
+        # ece484_racing steer_calibrate) overrides max_left/right_steer and adds the per-side
+        # command scale; without it the old VESC-model values 0.34 / 0.23 are used unchanged.
         self.declare_parameter('max_left_steer', 0.34)
         self.declare_parameter('max_right_steer', 0.23)
+        self.declare_parameter('steering_file', '')
         self.max_steer = float(self.get_parameter('max_left_steer').value)
         self.min_steer = -float(self.get_parameter('max_right_steer').value)
-        if not (math.isfinite(self.max_steer) and 0 < self.max_steer <= 0.34
-                and math.isfinite(self.min_steer) and -0.23 <= self.min_steer < 0):
-            raise ValueError('Steering bounds must remain within configured left 0.34 / right 0.23 rad')
+        self.left_scale = self.right_scale = 1.0
+        steering_file = os.path.expanduser(str(self.get_parameter('steering_file').value))
+        if steering_file and os.path.isfile(steering_file):
+            import yaml
+            cal = yaml.safe_load(open(steering_file)) or {}
+            self.max_steer = float(cal.get('max_left_steer', self.max_steer))
+            self.min_steer = -float(cal.get('max_right_steer', -self.min_steer))
+            self.left_scale = float(cal.get('left_scale', 1.0))
+            self.right_scale = float(cal.get('right_scale', 1.0))
+        if not (math.isfinite(self.max_steer) and 0 < self.max_steer <= 0.5
+                and math.isfinite(self.min_steer) and -0.5 <= self.min_steer < 0
+                and 0.5 <= self.left_scale <= 3.0 and 0.5 <= self.right_scale <= 3.0):
+            raise ValueError('Steering limits must be within 0.5 rad and scales within 0.5..3')
+        # Collision footprint centre ahead of base_link. 0.0 keeps the original box centred on
+        # base_link. If base_link is the rear axle, the real body sits further forward (front
+        # bumper ~0.45 m ahead), which is STRICTER ahead: on the 12-05 stop scans 0.17 unblocked
+        # 10 of 24 stops vs 18 of 24 at 0.0 (both with calibrated steering). Measure the car first.
+        self.declare_parameter('footprint_center_x', 0.0)
+        self.footprint_center_x = float(self.get_parameter('footprint_center_x').value)
+        # When no constant-steering arc is clear, try holding the current steering for these
+        # distances first and then turning ("straight, then turn"), as a driver does at a tight corner.
+        self.declare_parameter('delayed_turn_distances', [0.3, 0.6])
+        self.delayed_turn_distances = [float(d) for d in self.get_parameter('delayed_turn_distances').value]
+        self.delayed_turn = None
         # One candidate-bin change is scan/selection jitter, not a new maneuver.
         self.steering_settle_tolerance = max(self.max_steer, abs(self.min_steer)) / 10.0 + 0.005
         self.declare_parameter('safety_margin', 0.05)
@@ -316,7 +341,7 @@ class MappingController(Node):
         msg = AckermannDriveStamped()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.drive.speed = float(speed)
-        msg.drive.steering_angle = float(steer)
+        msg.drive.steering_angle = self.steer_command(steer)
         self.drive_pub.publish(msg)
         if self.live_drive_pub is not None:
             if not self.drive_enabled():
@@ -325,8 +350,13 @@ class MappingController(Node):
                 msg.drive.speed = 0.0
                 msg.drive.steering_angle = 0.0
             self.live_drive_pub.publish(msg)
-        self.last_steer = float(msg.drive.steering_angle)
+        self.last_steer = float(steer) if msg.drive.steering_angle != 0.0 or steer == 0.0 else 0.0
         self.last_command_speed = float(msg.drive.speed)
+
+    def steer_command(self, steer):
+        """Real wheel angle -> AckermannDrive.steering_angle (calibrated per-side scale)."""
+        steer = float(np.clip(steer, self.min_steer, self.max_steer))
+        return steer * (self.left_scale if steer >= 0.0 else self.right_scale)
 
     def scan_to_points(self, scan):
         """Convert LiDAR readings into base_link coordinates."""
@@ -583,24 +613,28 @@ class MappingController(Node):
         return np.concatenate((np.linspace(self.min_steer, 0.0, 11)[:-1],
                                np.linspace(0.0, self.max_steer, 11)))
 
-    def simulate_path(self, steering):
-        """Predict the path using a kinematic bicycle model."""
+    def simulate_path(self, steering, delayed=None):
+        """Predict the path using a kinematic bicycle model.
+
+        delayed=(distance, later_steering): drive `steering` for `distance`, then `later_steering`.
+        """
         x, y, yaw = 0.0, 0.0, 0.0
         path = []
 
         ds = 0.10
         steps = int(self.lookahead / ds)
 
-        for _ in range(steps):
-            yaw += ds * math.tan(steering) / self.wheelbase
+        for i in range(steps):
+            st = steering if delayed is None or i * ds < delayed[0] else delayed[1]
+            yaw += ds * math.tan(st) / self.wheelbase
             x += ds * math.cos(yaw)
             y += ds * math.sin(yaw)
             path.append((x, y, yaw))
 
         return path
 
-    def evaluate_path(self, steering, points, margin=None):
-        path = self.simulate_path(steering)
+    def evaluate_path(self, steering, points, margin=None, delayed=None):
+        path = self.simulate_path(steering, delayed)
         margin = self.safety_margin if margin is None else margin
         half_width = self.car_width / 2 + margin
         half_length = self.car_length / 2 + margin
@@ -615,7 +649,9 @@ class MappingController(Node):
             c = math.cos(yaw)
             s = math.sin(yaw)
 
-            # Transform obstacles into the predicted car frame.
+            # Transform obstacles into the predicted car frame (box centre footprint_center_x ahead).
+            dx = dx - self.footprint_center_x * c
+            dy = dy - self.footprint_center_x * s
             local_x = c * dx + s * dy
             local_y = -s * dx + c * dy
 
@@ -719,6 +755,26 @@ class MappingController(Node):
             if best_steering is not None:
                 break
 
+        self.delayed_turn = None
+        if best_steering is None and self.delayed_turn_distances:
+            # "Straight, then turn": keep the current steering for a bit, then any candidate.
+            for margin in margins:
+                self.active_safety_margin = margin
+                for d in self.delayed_turn_distances:
+                    for candidate in candidates:
+                        result = self.evaluate_path(self.last_steer, points, margin=margin,
+                                                    delayed=(d, candidate))
+                        if result is not None and result[0] > best_score:
+                            best_score, best_steering = result[0], self.last_steer
+                            self.delayed_turn = (d, candidate)
+                if best_steering is not None:
+                    break
+            if self.delayed_turn is not None:
+                self.get_logger().info(
+                    f'No single arc clear; holding {self.last_steer:.3f} rad for '
+                    f'{self.delayed_turn[0]:.1f} m, then {self.delayed_turn[1]:.3f} rad',
+                    throttle_duration_sec=1.0)
+
         if best_steering is None:
             self.get_logger().warn(
                 f'All paths rejected: {rejected_paths} candidates',
@@ -755,7 +811,8 @@ class MappingController(Node):
             command = self.last_steer if self.motor_speed_mps > 0.05 else steering
             self.drive(0.0, command, preserve_startup=True)
             return
-        if self.evaluate_path(steering, points, margin=self.active_safety_margin) is None:
+        if self.evaluate_path(steering, points, margin=self.active_safety_margin,
+                              delayed=self.delayed_turn) is None:
             self.note_planning_pause()
             self.steering_settle_until = now + 0.2
             if self.motor_speed_mps > 0.05:
@@ -780,7 +837,8 @@ class MappingController(Node):
             self.steering_settle_until = 0.0
 
         self.last_steer = steering
-        _, actual_clearance = self.evaluate_path(steering, points, margin=self.active_safety_margin)
+        _, actual_clearance = self.evaluate_path(steering, points, margin=self.active_safety_margin,
+                                                 delayed=self.delayed_turn)
 
         # Initial mapping uses a steady crawl. The former scaling requested
         # 0.08 m/s (369 ERPM), which produced zero measured motor rotation.

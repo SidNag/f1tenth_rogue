@@ -32,6 +32,7 @@ setup(
         'console_scripts': [
             'pure_pursuit = ece484_racing.pure_pursuit:main',
             'scan_localizer = ece484_racing.scan_localizer:main',
+            'steer_calibrate = ece484_racing.steer_calibrate:main',
             'waypoint_logger = ece484_racing.waypoint_logger:main',
         ],
     },

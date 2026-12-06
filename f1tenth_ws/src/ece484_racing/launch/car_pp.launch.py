@@ -53,6 +53,7 @@ def generate_launch_description():
         condition=IfCondition(LC('pp')),
         parameters=[pp_params, sim, {
             'waypoint_file': LC('waypoint_file'),
+            'steering_file': str(car_root / 'config' / 'steering.yaml'),
             'drive_topic': LC('drive_topic'),
             'speed': f('speed'),
             'use_csv_speed': ParameterValue(LC('use_csv_speed'), value_type=bool),

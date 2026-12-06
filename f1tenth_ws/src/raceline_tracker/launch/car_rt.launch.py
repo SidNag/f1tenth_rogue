@@ -56,6 +56,7 @@ def generate_launch_description():
         output='screen', condition=IfCondition(LC('rt')),
         parameters=[rt_params, sim, {
             'waypoint_file': LC('waypoint_file'),
+            'steering_file': str(car_root / 'config' / 'steering.yaml'),
             'drive_topic': LC('drive_topic'),
             'speed': f('speed'),
             'use_csv_speed': b('use_csv_speed'),

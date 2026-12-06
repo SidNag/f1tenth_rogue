@@ -12,8 +12,10 @@ How it works (one control tick, run at `rate_hz`):
      radius Ld around the car (interpolated on the segment).
   5. Geometry: express the goal in the car frame (x forward, y left). The arc
      through the rear axle and the goal has curvature kappa = 2*y_c / Ld^2.
-  6. Steering for a kinematic bicycle: delta = atan(wheelbase * kappa),
-     clamped to +-max_steer.
+  6. Steering for a kinematic bicycle: delta = atan(wheelbase * kappa), the real
+     wheel angle, clamped to the car's limits and converted to the steering command
+     by steering.py: from steering_file (car/config/steering.yaml, written by
+     steer_calibrate) when it exists, else +-max_steer with no conversion.
   7. Safety: if the pose is missing/stale, or the deadman button is not held
      (when use_deadman is true), publish speed 0. As in rogue_mapping_car's
      mapping_controller, RB must be released once after the node starts before it
@@ -68,6 +70,7 @@ from tf2_ros import Buffer, TransformListener
 from vesc_msgs.msg import VescStateStamped
 from visualization_msgs.msg import Marker
 
+from ece484_racing import steering as steering_model
 from ece484_racing.safety_monitor import SafetyMonitor
 from ece484_racing.startup_profile import StartupProfile
 
@@ -118,6 +121,14 @@ class PurePursuit(Node):
         self.waypoint_file = p('waypoint_file', '').value
         self.wheelbase = float(p('wheelbase', 0.33).value)
         self.max_steer = float(p('max_steer', 0.26).value)
+        steering_file = p('steering_file', '').value
+        if steering_file and os.path.isfile(os.path.expanduser(steering_file)):
+            cal = steering_model.load(os.path.expanduser(steering_file))
+            self.steering = steering_model.Steering(**cal)
+            steer_src = f'{steering_file} (L {cal["max_left_steer"]} / R {cal["max_right_steer"]} rad)'
+        else:
+            self.steering = steering_model.Steering(self.max_steer, self.max_steer)
+            steer_src = f'max_steer +-{self.max_steer}'
         self.speed = float(p('speed', 1.5).value)
         self.use_csv_speed = bool(p('use_csv_speed', False).value)
         self.lookahead_min = float(p('lookahead_min', 0.6).value)
@@ -186,7 +197,7 @@ class PurePursuit(Node):
             f'Loaded {self.n} waypoints from {self.waypoint_file}; speed={self.speed} m/s, '
             f'Ld={self.lookahead_min}+{self.lookahead_gain}*v, deadman={self.use_deadman}, '
             f'closed_loop={self.closed_loop}, csv_lookahead={self.use_csv_lookahead}, '
-            f'startup_profile={self.use_startup_profile} '
+            f'steering {steer_src}, startup_profile={self.use_startup_profile} '
             f'({self.profile.boost_speed} m/s <= {self.profile.boost_duration} s, tau {self.profile.decay_tau} s)')
         if self.use_deadman:
             self.get_logger().info('Release RB once, then hold RB to drive')
@@ -353,8 +364,7 @@ class PurePursuit(Node):
         dist = math.hypot(x_c, y_c)  # == ld except when aiming at a fallback point
 
         kappa = 2.0 * y_c / (dist * dist) if dist > 1e-6 else 0.0
-        steer = math.atan(self.wheelbase * kappa)
-        steer = max(-self.max_steer, min(self.max_steer, steer))
+        steer = self.steering.command(math.atan(self.wheelbase * kappa))
 
         driving = self.deadman_ok() and speed > 0.0
         if not self.safety_ok((x, y, yaw), speed, driving):

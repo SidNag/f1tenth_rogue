@@ -23,6 +23,7 @@ x,y[,v] CSV (curvature is then computed from x,y). Debug: ~/ref (Marker at the p
 ~/path (nav_msgs/Path), ~/debug (Float32MultiArray: cte, e_psi, kappa, ff, fb_head, fb_cte, steer, speed).
 """
 import math
+import os
 import signal
 import time
 
@@ -38,6 +39,7 @@ from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
 from sensor_msgs.msg import Joy
 from std_msgs.msg import Float32MultiArray
+from ece484_racing import steering as steering_model
 from ece484_racing.safety_monitor import SafetyMonitor
 from ece484_racing.startup_profile import StartupProfile
 from tf2_ros import Buffer, TransformListener
@@ -62,6 +64,12 @@ class RacelineTracker(Node):
         wheelbase = float(p('wheelbase', 0.34).value)
         self.max_left_steer = float(p('max_left_steer', 0.34).value)
         self.max_right_steer = float(p('max_right_steer', 0.23).value)
+        steering_file = p('steering_file', '').value
+        cal = {'max_left_steer': self.max_left_steer, 'max_right_steer': self.max_right_steer}
+        if steering_file and os.path.isfile(os.path.expanduser(steering_file)):
+            cal = steering_model.load(os.path.expanduser(steering_file))
+            self.max_left_steer, self.max_right_steer = cal['max_left_steer'], cal['max_right_steer']
+        self.steering = steering_model.Steering(**cal)   # actual wheel angle -> steering command
         self.speed = float(p('speed', 1.0).value)
         self.use_csv_speed = bool(p('use_csv_speed', False).value)
         self.speed_scale = float(p('speed_scale', 1.0).value)
@@ -263,7 +271,7 @@ class RacelineTracker(Node):
         elif self.use_startup_profile:
             speed = self.profile.command(speed, time.monotonic())
         self.cmd_speed = speed
-        self.publish_drive(speed, steer)
+        self.publish_drive(speed, self.steering.command(steer))
         self.publish_marker(*info['foot'])
         self.debug_pub.publish(Float32MultiArray(data=[
             float(info['cte']), float(info['e_psi']), float(info['kappa']), float(info['ff']),
