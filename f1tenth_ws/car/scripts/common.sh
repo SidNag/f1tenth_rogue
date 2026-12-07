@@ -45,9 +45,51 @@ start_job() {
   printf 'started %s (pid %s), log: %s/%s.log\n' "$name" "$!" "$LOGS" "$name"
 }
 
+# Odometry source for bringup: wheel = vesc_to_odom publishes odom->base_link (yaw from the servo
+# command); imu = vesc_to_odom's TF is off and imu_odom (wheel speed + RealSense gyro) publishes it.
+# map_plan_race.sh defaults to imu; everything else keeps wheel unless ODOM=imu is exported.
+ODOM=${ODOM:-wheel}
+
+vesc_config() {  # prints the vesc config bringup should use for $ODOM
+  if [[ $ODOM != imu ]]; then
+    echo "$CONFIG/vesc_car.yaml"
+    return
+  fi
+  local f="$RUN/vesc_car_imu.yaml"
+  mkdir -p -- "$RUN" &&
+    sed '/^vesc_to_odom_node:/,/^[^[:space:]#]/ s/^\([[:space:]]*publish_tf:[[:space:]]*\)true/\1false/' \
+      "$CONFIG/vesc_car.yaml" > "$f" &&
+    sed -n '/^vesc_to_odom_node:/,/^[^[:space:]#]/p' "$f" | grep -q 'publish_tf: false' &&
+    echo "$f"
+}
+
 start_bringup() {
+  local cfg
+  cfg=$(vesc_config) || { echo "Could not write the imu-odometry vesc config." >&2; return 1; }
   start_job bringup ros2 launch f1tenth_stack bringup_launch.py \
-    "vesc_config:=$CONFIG/vesc_car.yaml" "joy_config:=$CONFIG/joy_slow.yaml"
+    "vesc_config:=$cfg" "joy_config:=$CONFIG/joy_slow.yaml"
+}
+
+bringup_odom() {  # odometry mode of the running bringup: imu, wheel or none (vesc_to_odom not up)
+  case "$(timeout 10 ros2 param get /vesc_to_odom_node publish_tf 2>/dev/null)" in
+    *False*) echo imu ;;
+    *True*) echo wheel ;;
+    *) echo none ;;
+  esac
+}
+
+start_imu_odom() {  # start imu_odom (publishes odom->base_link) and wait for its gyro calibration
+  job_running imuodom && return 0
+  start_job imuodom "$CAR_ROOT/scripts/start_imu_odom.sh" replace -p publish_rate:=100.0
+  local i
+  for ((i = 0; i < 60; i++)); do
+    grep -q 'gyro bias calibrated' "$LOGS/imuodom.log" 2>/dev/null && return 0
+    group_running "$(job_pid imuodom)" || { echo "imu_odom exited. See $LOGS/imuodom.log" >&2; return 1; }
+    sleep .5
+  done
+  echo "imu_odom did not calibrate in 30 s (car moving?). See $LOGS/imuodom.log" >&2
+  stop_job imuodom
+  return 1
 }
 
 stop_job() {

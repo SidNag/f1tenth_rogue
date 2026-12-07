@@ -34,6 +34,6 @@ start_job pp ros2 launch ece484_racing car_pp.launch.py \
 if ((record)) && ! job_running ppbag; then
   sleep 3
   start_job ppbag ros2 bag record -o "$BAGS/pp_$(date +%Y%m%d_%H%M%S)" \
-    /scan /odom /tf /tf_static /sensors/core /joy /drive /teleop /ackermann_cmd \
+    /scan /odom /imu_odom /imu_odom/imu /tf /tf_static /sensors/core /joy /drive /teleop /ackermann_cmd \
     /commands/motor/speed /amcl_pose /particle_cloud /pure_pursuit/lookahead
 fi
