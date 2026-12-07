@@ -28,10 +28,12 @@ def yaw_rate(gyro_xyz, axis='y', sign=-1.0, bias=(0.0, 0.0, 0.0)):
 class BiasCalibrator:
     """Average the gyro while the car is still. Restarts if it sees motion."""
 
-    def __init__(self, duration=2.0, max_rate=0.15, max_std=0.03, max_bias=0.03):
+    def __init__(self, duration=2.0, max_rate=0.15, max_std=0.03, max_bias=0.03, min_samples=20):
         # car3 still: per-axis std <= 0.02 rad/s, |bias| <= 0.005 rad/s, spikes to ~0.05
         self.duration, self.max_rate, self.max_std = duration, max_rate, max_std
         self.max_bias = max_bias
+        # min_samples guards against a startup burst of frames with stale camera timestamps
+        self.min_samples = min_samples
         self.reset()
 
     def reset(self):
@@ -52,7 +54,7 @@ class BiasCalibrator:
         for i in range(3):
             self.s[i] += gyro_xyz[i]
             self.s2[i] += gyro_xyz[i] ** 2
-        if t - self.t0 < self.duration or self.n < 20:
+        if t - self.t0 < self.duration or self.n < self.min_samples:
             return None
         mean = [s / self.n for s in self.s]
         std = [math.sqrt(max(s2 / self.n - m * m, 0.0)) for s2, m in zip(self.s2, mean)]

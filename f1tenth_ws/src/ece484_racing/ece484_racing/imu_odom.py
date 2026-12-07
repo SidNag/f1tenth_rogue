@@ -49,7 +49,10 @@ class ImuOdom(Node):
         odom_topic = p('odom_topic', '/odom').value
 
         self.lock = threading.Lock()
-        self.calib = BiasCalibrator(duration=calib)
+        # 80 % of the expected sample count: the first frames after start can carry stale
+        # timestamps that make 2 s of 'camera time' pass in a fraction of a second.
+        self.calib = BiasCalibrator(duration=calib, min_samples=int(0.8 * calib * self.gyro_fps))
+        self.skip = 10
         self.bias = None
         self.integ = OdomIntegrator()
         self.last_gyro = (0.0, 0.0, 0.0)
@@ -95,6 +98,9 @@ class ImuOdom(Node):
         g = (d.x, d.y, d.z)
         tc = m.get_timestamp() * 1e-3
         with self.lock:
+            if self.skip > 0:
+                self.skip -= 1
+                return
             if not hasattr(self, 'clock_off'):
                 self.clock_off = self.get_clock().now().nanoseconds * 1e-9 - tc
             t = tc + self.clock_off
@@ -104,7 +110,8 @@ class ImuOdom(Node):
                 b = self.calib.add(tc, g, moving=self.moving)
                 if b is not None:
                     self.bias = b
-                    self.get_logger().info(f'gyro bias calibrated: {[round(x, 5) for x in b]} rad/s')
+                    self.get_logger().info(f'gyro bias calibrated from {self.calib.n} samples: '
+                                           f'{[round(x, 5) for x in b]} rad/s')
                 return
             self.integ.add_gyro(t, yaw_rate(g, self.axis, self.sign, self.bias))
 

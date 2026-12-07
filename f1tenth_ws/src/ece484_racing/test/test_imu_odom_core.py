@@ -89,3 +89,15 @@ def test_stale_wheel_speed_stops_translation():
     for k in range(1, 201):                               # 1 s of gyro, speed never updated
         o.add_gyro(k * 0.005, 0.0)
     assert 0.15 < o.x < 0.25
+
+
+def test_calibration_needs_enough_samples():
+    """A burst of frames whose timestamps span 2 s must not finish calibration early."""
+    c = BiasCalibrator(duration=2.0, min_samples=320)
+    assert all(c.add(k * 0.05, (0.0, 0.001, 0.0)) is None for k in range(100))
+    b = None
+    k = 100
+    while b is None:
+        b = c.add(k * 0.05, (0.0, 0.001, 0.0))
+        k += 1
+    assert c.n >= 320
