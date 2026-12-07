@@ -35,6 +35,11 @@ export LD_LIBRARY_PATH=$RS/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 if [[ $mode == shadow ]]; then
   args=(-p odom_topic:=/imu_odom -p publish_tf:=false)
 else
+  if timeout 10 ros2 param get /vesc_to_odom_node publish_tf 2>/dev/null | grep -q True; then
+    echo "vesc_to_odom is publishing the odom->base_link TF. Set publish_tf: false for" >&2
+    echo "vesc_to_odom_node in car/config/vesc_car.yaml and restart bringup first." >&2
+    exit 1
+  fi
   args=(-p odom_topic:=/imu_odom -p publish_tf:=true)
 fi
 exec ros2 run ece484_racing imu_odom --ros-args \
