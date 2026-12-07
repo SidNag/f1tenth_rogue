@@ -42,7 +42,7 @@ start_job rt ros2 launch raceline_tracker car_rt.launch.py \
 if ((record)) && ! job_running rtbag; then
   sleep 3
   start_job rtbag ros2 bag record -o "$BAGS/rt_$(date +%Y%m%d_%H%M%S)" \
-    /scan /odom /tf /tf_static /sensors/core /joy /drive /teleop /ackermann_cmd \
+    /scan /odom /imu_odom /imu_odom/imu /tf /tf_static /sensors/core /joy /drive /teleop /ackermann_cmd \
     /commands/motor/speed /amcl_pose /particle_cloud /scan_localizer/pose /scan_localizer/quality \
     /raceline_tracker/ref /raceline_tracker/debug
 fi

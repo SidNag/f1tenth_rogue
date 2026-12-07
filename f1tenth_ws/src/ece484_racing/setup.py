@@ -30,6 +30,7 @@ setup(
     },
     entry_points={
         'console_scripts': [
+            'imu_odom = ece484_racing.imu_odom:main',
             'pure_pursuit = ece484_racing.pure_pursuit:main',
             'scan_localizer = ece484_racing.scan_localizer:main',
             'steer_calibrate = ece484_racing.steer_calibrate:main',
