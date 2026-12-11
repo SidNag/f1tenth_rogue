@@ -48,9 +48,64 @@ def load_config(path=None, overrides=None):
             else:
                 cfg[k] = v
     cfg.update({k: v for k, v in (overrides or {}).items() if v is not None})
-    cfg['kappa_max'] = math.tan(cfg['max_steer_rad']) / cfg['wheelbase']
-    cfg['w_opt'] = cfg['vehicle_width'] + 2.0 * cfg['wall_margin']  # TUMFTM width_opt
+    return derive(cfg)
+
+
+def derive(cfg):
+    """Derived limits. kappa > 0 = turning left (TUMFTM / map frame convention).
+
+    Steering: max_steer_left_rad / max_steer_right_rad, unless max_steer_rad (or --max-steer) is set,
+    which then caps both directions (old single-limit behaviour).
+    Clearance: the car centre must stay >= min_clear = vehicle_width/2 + wall_margin from every wall
+    (checked strictly). The QP and the width measurement plan with plan_buffer_m more than that
+    (w_opt), so map discretisation / IQP error can eat the buffer but never min_clear.
+    """
+    if cfg.get('max_steer_rad') is not None:
+        cfg['max_steer_left_rad'] = cfg['max_steer_right_rad'] = float(cfg['max_steer_rad'])
+    cfg['kappa_left'] = math.tan(cfg['max_steer_left_rad']) / cfg['wheelbase']
+    cfg['kappa_right'] = math.tan(cfg['max_steer_right_rad']) / cfg['wheelbase']
+    cfg['kappa_max'] = max(cfg['kappa_left'], cfg['kappa_right'])  # plots / summary only
+    cfg['min_clear'] = cfg['vehicle_width'] / 2.0 + cfg['wall_margin']
+    cfg['w_opt'] = 2.0 * (cfg['min_clear'] + cfg['plan_buffer_m'])  # TUMFTM width_opt used in the QP
     return cfg
+
+
+class KappaBounds(float):
+    """Curvature bound for tph.opt_min_curv with different left / right limits.
+
+    opt_min_curv (trajectory_planning_helpers 0.79) uses kappa_bound only in
+        con_ge = ones * kappa_bound - kappa_ref          -> kappa <= +kappa_bound   (left turns)
+        con_le = -(ones * -kappa_bound - kappa_ref)      -> kappa >= -kappa_bound   (right turns)
+    As a number this object is the LEFT limit; its negation is minus the RIGHT limit, so the QP gets
+    -kappa_right <= kappa <= kappa_left. The final check in main() verifies the result per side.
+    """
+    def __new__(cls, left, right):
+        obj = super().__new__(cls, left)
+        obj.right = float(right)
+        return obj
+
+    def __neg__(self):
+        return -self.right
+
+    def __repr__(self):
+        return f'KappaBounds(left={float(self):.3f}, right={self.right:.3f})'
+
+
+def kappa_bounds(cfg):
+    """QP bounds: the steering limits shrunk by kappa_tolerance, so the IQP's final linearisation
+    error cannot push the line past the real limit (which is checked without slack)."""
+    f = 1.0 - cfg['kappa_tolerance']
+    return KappaBounds(cfg['kappa_left'] * f, cfg['kappa_right'] * f)
+
+
+def steer_for(kappa, cfg):
+    return math.atan(kappa * cfg['wheelbase'])
+
+
+def kappa_excess(kappa, cfg):
+    """(left peak, right peak, worst fraction over the limit; <= 0 means within limits)."""
+    kl, kr = float(np.max(kappa)), float(-np.min(kappa))
+    return kl, kr, max(kl / cfg['kappa_left'], kr / cfg['kappa_right']) - 1.0
 
 
 # ---------------------------------------------------------------- optimisation
@@ -169,7 +224,7 @@ def plot_all(out, name, m, reftrack, region, cfg, line, clearance, vx, feasible,
     axm.contour(gx, gy, region.astype(float), levels=[0.5], colors=[muted], linewidths=1.0)
     axm.plot([], [], color=muted, lw=1.0, label='drivable region used (wall gaps sealed)')
     ri, li = bounds(reftrack, cfg['w_opt'] / 2)
-    axm.plot(ri[:, 0], ri[:, 1], '--', color=ink, lw=1.0, label='allowed car-centre band (QP bounds)')
+    axm.plot(ri[:, 0], ri[:, 1], '--', color=ink, lw=1.0, label='car-centre band the QP plans in')
     axm.plot(li[:, 0], li[:, 1], '--', color=ink, lw=1.0)
     cl = np.vstack((reftrack[:, :2], reftrack[:1, :2]))
     axm.plot(cl[:, 0], cl[:, 1], ':', color=muted, lw=1.2, label='centerline')
@@ -183,7 +238,7 @@ def plot_all(out, name, m, reftrack, region, cfg, line, clearance, vx, feasible,
         axm.add_collection(lc)
         cb = fig.colorbar(lc, ax=axm, fraction=0.025, pad=0.01)
         cb.set_label('raceline |curvature| [1/m]  (max allowed %.2f)' % kmax)
-        over = np.abs(line['kappa']) > kmax * (1 + cfg['kappa_tolerance'])
+        over = (line['kappa'] > cfg['kappa_left']) | (line['kappa'] < -cfg['kappa_right'])
         if over.any():
             axm.plot(line['xy'][over, 0], line['xy'][over, 1], 'o', ms=4, color=bad,
                      label='curvature above limit')
@@ -213,16 +268,17 @@ def plot_all(out, name, m, reftrack, region, cfg, line, clearance, vx, feasible,
     a = axs[0]
     a.plot(s_c * line['length'] / max(s_c[-1], 1e-9), k_c, color=muted, lw=1.2, label='centerline')
     a.plot(line['s'], line['kappa'], color=accent, lw=2.0, label='raceline')
-    for v in (kmax, -kmax):
+    for v in (cfg['kappa_left'], -cfg['kappa_right']):
         a.axhline(v, color=bad, ls='--', lw=1)
-    a.text(line['s'][-1], kmax, ' limit', color=bad, va='bottom', ha='right', fontsize=8)
+    a.text(line['s'][-1], cfg['kappa_left'], ' left limit', color=bad, va='bottom', ha='right', fontsize=8)
+    a.text(line['s'][-1], -cfg['kappa_right'], ' right limit', color=bad, va='top', ha='right', fontsize=8)
     a.set_ylim(-2.2 * kmax, 2.2 * kmax)
     a.set_ylabel('curvature [1/m]\n(<0 = turning right)')
     a.legend(loc='lower left', fontsize=8)
     a = axs[1]
     a.plot(line['s'], clearance, color=accent, lw=2.0)
-    a.axhline(cfg['w_opt'] / 2, color=bad, ls='--', lw=1)
-    a.text(line['s'][-1], cfg['w_opt'] / 2, ' required (width/2 + margin)', color=bad, va='bottom',
+    a.axhline(cfg['min_clear'], color=bad, ls='--', lw=1)
+    a.text(line['s'][-1], cfg['min_clear'], ' required (width/2 + margin)', color=bad, va='bottom',
            ha='right', fontsize=8)
     a.set_ylabel('car centre to wall [m]')
     a = axs[2]
@@ -247,17 +303,20 @@ def main():
     ap.add_argument('--out', help='output directory (default: <map dir>/raceline_<map name>)')
     ap.add_argument('--start', nargs=3, type=float, metavar=('X', 'Y', 'YAW'),
                     help='start pose in map frame (overrides start_pose)')
-    ap.add_argument('--max-steer', type=float, help='steering limit [rad] (overrides max_steer_rad)')
+    ap.add_argument('--max-steer', type=float,
+                    help='one steering limit [rad] for both directions (overrides the left/right limits)')
+    ap.add_argument('--max-steer-left', type=float, help='left steering limit [rad] (max_steer_left_rad)')
+    ap.add_argument('--max-steer-right', type=float, help='right steering limit [rad] (max_steer_right_rad)')
     ap.add_argument('--margin', type=float, help='wall margin [m] (overrides wall_margin)')
     ap.add_argument('--speed', type=float, help='constant speed [m/s]')
     args = ap.parse_args()
 
     cfg = load_config(args.config, {'start_pose': args.start, 'max_steer_rad': args.max_steer,
+                                    'max_steer_left_rad': args.max_steer_left,
+                                    'max_steer_right_rad': args.max_steer_right,
                                     'wall_margin': args.margin})
     if args.speed is not None:
         cfg['speed_profile']['speed'] = args.speed
-    cfg['kappa_max'] = math.tan(cfg['max_steer_rad']) / cfg['wheelbase']
-    cfg['w_opt'] = cfg['vehicle_width'] + 2.0 * cfg['wall_margin']
 
     name = os.path.splitext(os.path.basename(args.map))[0]
     out = args.out or os.path.join(os.path.dirname(os.path.abspath(args.map)), f'raceline_{name}')
@@ -270,7 +329,10 @@ def main():
         print(f'ERROR: {e}', file=sys.stderr)
         return 1
     clear_grid = m2t.clearance_map(m, dbg['region'])
-    min_clear = cfg['w_opt'] / 2 - m.res  # allow one map cell of discretisation error
+    min_clear = cfg['min_clear']  # strict: the plan_buffer_m in w_opt absorbs discretisation error
+    if cfg['plan_buffer_m'] < m.res:
+        print(f'WARNING: plan_buffer_m {cfg["plan_buffer_m"]:.3f} m is below the map cell size {m.res:.3f} m; '
+              f'lines may be rejected for clearance.', file=sys.stderr)
 
     def remeasure(xy):
         return m2t.qp_widths(m, dbg['safe'], xy, cfg['w_opt'] / 2)[0]
@@ -284,34 +346,38 @@ def main():
           f'width min {w.min():.2f} / mean {w.mean():.2f} m')
     if dbg['n_narrow']:
         print(f'WARNING: at {dbg["n_narrow"]} centerline points even the centerline is closer than '
-              f'vehicle_width/2 + wall_margin = {cfg["w_opt"] / 2:.2f} m to a wall; the line is pinned '
+              f'vehicle_width/2 + wall_margin + plan_buffer_m = {cfg["w_opt"] / 2:.3f} m to a wall; the line is pinned '
               f'to the centerline there and will be rejected if it stays too close.')
 
     summary = {'map': os.path.abspath(args.map), 'kappa_max': round(cfg['kappa_max'], 4),
-               'max_steer_rad': cfg['max_steer_rad'], 'wall_margin': cfg['wall_margin'],
-               'vehicle_width': cfg['vehicle_width'], 'start_pose': cfg['start_pose'],
+               'kappa_left': round(cfg['kappa_left'], 4), 'kappa_right': round(cfg['kappa_right'], 4),
+               'max_steer_left_rad': cfg['max_steer_left_rad'], 'max_steer_right_rad': cfg['max_steer_right_rad'],
+               'wheelbase': cfg['wheelbase'], 'wall_margin': cfg['wall_margin'],
+               'vehicle_width': cfg['vehicle_width'], 'min_centre_to_wall_m': round(cfg['min_clear'], 4),
+               'plan_buffer_m': cfg['plan_buffer_m'], 'start_pose': cfg['start_pose'],
                'track_width_min_m': round(float(w.min()), 3), 'track_width_mean_m': round(float(w.mean()), 3)}
 
     feasible, line, reason = True, None, ''
     try:
-        line = min_curv_iqp(reftrack, cfg['kappa_max'], cfg, remeasure, clearance_ok)
-        kpeak = float(np.max(np.abs(line['kappa'])))
-        if kpeak > cfg['kappa_max'] * (1 + cfg['kappa_tolerance']):
+        line = min_curv_iqp(reftrack, kappa_bounds(cfg), cfg, remeasure, clearance_ok)
+        kl, kr, over = kappa_excess(line['kappa'], cfg)
+        if over > 0:
             feasible = False
-            reason = (f'raceline peak curvature {kpeak:.2f} 1/m exceeds limit {cfg["kappa_max"]:.2f} 1/m '
-                      f'(needs steer {math.atan(kpeak * cfg["wheelbase"]):.3f} rad)')
+            reason = (f'raceline curvature left {kl:.2f} / right {kr:.2f} 1/m exceeds the limits '
+                      f'{cfg["kappa_left"]:.2f} / {cfg["kappa_right"]:.2f} 1/m (needs steer left '
+                      f'{steer_for(kl, cfg):.3f} / right {steer_for(kr, cfg):.3f} rad)')
     except (ValueError, RuntimeError) as e:  # quadprog: "constraints are inconsistent"
         feasible = False
-        reason = f'QP infeasible with kappa_max {cfg["kappa_max"]:.2f} 1/m: {e}'
+        reason = (f'QP infeasible with curvature limits left {cfg["kappa_left"]:.2f} / right '
+                  f'{cfg["kappa_right"]:.2f} 1/m: {e}')
 
     if not feasible and line is None:
         # diagnostic: solve without the curvature limit to show what the track demands
         try:
             line = min_curv_iqp(reftrack, 10.0, cfg, remeasure, clearance_ok)
-            kpeak = float(np.max(np.abs(line['kappa'])))
-            reason += (f'. Without the limit the tightest line still needs {kpeak:.2f} 1/m '
-                       f'(steer {math.atan(kpeak * cfg["wheelbase"]):.3f} rad = '
-                       f'{math.degrees(math.atan(kpeak * cfg["wheelbase"])):.1f} deg).')
+            kl, kr, _ = kappa_excess(line['kappa'], cfg)
+            reason += (f'. Without the limit the tightest line still needs left {kl:.2f} / right {kr:.2f} 1/m '
+                       f'(steer left {steer_for(kl, cfg):.3f} / right {steer_for(kr, cfg):.3f} rad).')
         except (ValueError, RuntimeError) as e:
             reason += f'. Unconstrained solve also failed: {e}'
             line = None
@@ -321,27 +387,32 @@ def main():
 
     if line is not None:
         kpeak = float(np.max(np.abs(line['kappa'])))
+        kl, kr, _ = kappa_excess(line['kappa'], cfg)
         summary.update({'lap_length_m': round(line['length'], 3), 'qp_passes': line['passes'], 'iqp_iterations_last_pass': line['iters'],
                         'raceline_kappa_peak': round(kpeak, 4),
-                        'raceline_steer_peak_rad': round(math.atan(kpeak * cfg['wheelbase']), 4),
+                        'raceline_steer_peak_rad': round(steer_for(kpeak, cfg), 4),
+                        'raceline_steer_peak_left_rad': round(steer_for(max(kl, 0.0), cfg), 4),
+                        'raceline_steer_peak_right_rad': round(steer_for(max(kr, 0.0), cfg), 4),
                         'min_wall_clearance_m': round(float(clearance.min()), 3),
                         'lap_time_est_s': round(float(np.sum(line['el'] / np.maximum(vx, 1e-3))), 2)})
         if feasible and clearance.min() < min_clear:
             feasible = False
-            reason = (f'raceline gets {clearance.min():.2f} m from a wall, wanted '
-                      f'{cfg["w_opt"] / 2:.2f} m (track too narrow for this margin?)')
+            reason = (f'raceline gets {clearance.min():.3f} m from a wall, wanted '
+                      f'{min_clear:.3f} m (track too narrow for this margin?)')
 
-    note = (f'kappa_max {cfg["kappa_max"]:.2f} 1/m (steer {cfg["max_steer_rad"]:.2f} rad), '
-            f'wall margin {cfg["wall_margin"]:.2f} m, car width {cfg["vehicle_width"]:.2f} m')
+    note = (f'curvature limit L {cfg["kappa_left"]:.2f} / R {cfg["kappa_right"]:.2f} 1/m '
+            f'(steer {cfg["max_steer_left_rad"]:.2f} / {cfg["max_steer_right_rad"]:.2f} rad), '
+            f'car width {cfg["vehicle_width"]:.2f} m + margin {cfg["wall_margin"]:.2f} m')
     if line is not None:
-        note += f'; lap {line["length"]:.1f} m, min wall clearance {clearance.min():.2f} m'
+        note += f'; lap {line["length"]:.1f} m, min wall clearance {clearance.min():.3f} m'
     plot_all(out, name, m, reftrack, dbg['region'], cfg, line, clearance, vx, feasible, note)
 
     summary['feasible'] = feasible
     if feasible:
         write_outputs(out, name, line, vx, ax)
-        print(f'OK: raceline {line["length"]:.1f} m, peak curvature {summary["raceline_kappa_peak"]:.2f} '
-              f'(limit {cfg["kappa_max"]:.2f}) 1/m, min wall clearance {clearance.min():.2f} m')
+        print(f'OK: raceline {line["length"]:.1f} m, peak curvature left {max(kl, 0):.2f} / right {max(kr, 0):.2f} '
+              f'(limits {cfg["kappa_left"]:.2f} / {cfg["kappa_right"]:.2f}) 1/m, min wall clearance '
+              f'{clearance.min():.3f} m (required {min_clear:.3f})')
         print(f'wrote {out}/{name}_raceline.csv (+ _tum.csv, plots)')
     else:
         summary['reason'] = reason

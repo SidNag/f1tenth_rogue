@@ -33,7 +33,9 @@ while (($#)); do
 done
 [[ -f $map && -f $waypoints ]] || { echo "Missing map or waypoint file: $map / $waypoints" >&2; exit 1; }
 pose=(x:=0.0 y:=0.0 yaw:=0.0)
-if [[ -f ${map%.yaml}.start ]]; then
+if [[ -n ${POSE:-} ]]; then          # demo_race.sh passes the pose it found (find_pose.py)
+  read -ra pose <<< "$POSE"
+elif [[ -f ${map%.yaml}.start ]]; then
   read -ra pose < "${map%.yaml}.start"
 fi
 printf 'Map: %s\nRaceline: %s\n' "$map" "$waypoints"
@@ -41,9 +43,9 @@ start_job rt ros2 launch raceline_tracker car_rt.launch.py \
   "map:=$map" "waypoint_file:=$waypoints" "${pose[@]}" "$@"
 if ((record)) && ! job_running rtbag; then
   sleep 3
-  start_job rtbag ros2 bag record -o "$BAGS/rt_$(date +%Y%m%d_%H%M%S)" \
+  start_job rtbag ros2 bag record -o "$BAGS/${BAG_PREFIX:-}rt_$(date +%Y%m%d_%H%M%S)" \
     /scan /odom /imu_odom /imu_odom/imu /tf /tf_static /sensors/core /joy /drive /teleop /ackermann_cmd \
-    /commands/motor/speed /amcl_pose /particle_cloud /scan_localizer/pose /scan_localizer/quality \
+    /commands/motor/speed /commands/servo/position /amcl_pose /particle_cloud /scan_localizer/pose /scan_localizer/quality \
     /raceline_tracker/ref /raceline_tracker/debug
 fi
 echo "Check: tail -f $LOGS/rt.log   (want: 'Loaded N waypoints', amcl 'Setting pose', 'Managed nodes are active')"
