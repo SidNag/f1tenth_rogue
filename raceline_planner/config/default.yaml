@@ -4,12 +4,16 @@
 # --- pose when mapping started, so (0, 0, 0) is the start line facing +x.
 start_pose: [0.0, 0.0, 0.0]     # x [m], y [m], yaw [rad]; sets driving direction + where the lap starts
 
-# --- vehicle
-wheelbase: 0.34                 # m (measured 11/14)
-vehicle_width: 0.30             # m, body width used for wall clearance
-max_steer_rad: 0.20             # conservative: right lock is only ~13 deg (0.23 rad). kappa_max = tan(max_steer)/wheelbase
-wall_margin: 0.25               # m, extra gap kept between the car's SIDE and the wall
-                                # (car centre stays >= vehicle_width/2 + wall_margin = 0.40 m from any wall)
+# --- vehicle (same collision model as the mapping controller: 31 cm car + 5 cm padding)
+wheelbase: 0.34                 # m (measured 11/14); also used by the controller and wheel odometry
+vehicle_width: 0.31             # m, collision-model width (half-width 0.155 m)
+wall_margin: 0.05               # m, padding between the car's SIDE and the wall, the mapping controller's normal mode
+                                # -> car centre stays >= vehicle_width/2 + wall_margin = 0.205 m from any wall (checked strictly)
+plan_buffer_m: 0.05             # m, extra the QP plans with on top of that (>= 1 map cell) so map discretisation and
+                                # IQP error can only eat this buffer, never the 0.205 m. Plans to 0.255 m.
+max_steer_left_rad: 0.34        # rad, left servo limit  -> kappa_left  = tan(0.34)/0.34 = 1.04 1/m (R 0.96 m)
+max_steer_right_rad: 0.23       # rad, right servo limit -> kappa_right = tan(0.23)/0.34 = 0.69 1/m (R 1.46 m)
+max_steer_rad: null             # set (or --max-steer) to use ONE limit for both directions instead of the two above
 
 # --- map -> track
 seal_wall_gaps_m: 0.6           # m, closes wall gaps up to this width so the free space cannot leak out of the track (SLAM walls have lidar gaps). Must stay below the narrowest corridor width
@@ -23,7 +27,7 @@ smoothing_sigma_m: 0.10          # m, RMS deviation the centerline smoothing may
 iqp_iters_min: 3
 iqp_iters_max: 20               # safety cap on IQP iterations
 iqp_curverror_allowed: 0.01     # rad/m (TUMFTM default)
-kappa_tolerance: 0.05           # final line may exceed kappa_max by this fraction before it is rejected
+kappa_tolerance: 0.05           # QP plans to (1 - this) of each steering limit; the final line is rejected if it exceeds the limit itself
 stepsize_interp_after_opt: 0.10 # m, spacing of the output waypoints
 
 # --- speed profile (placeholder until a/ay limits are measured on the car)
